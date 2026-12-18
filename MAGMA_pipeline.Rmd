@@ -1,0 +1,3716 @@
+---
+title: "FCG rat sex-effect gene sets and human disease GWAS (MAGMA v1.10)"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+---
+
+# Overview
+
+Manuscript: Fig 5G (plotted in the manuscript R Markdown, chunk 5G) and Table S12 (`Supplementary_Table_GWAS_summary.xlsx`, Section 6.6). Heavy-lifting section 5G.
+
+This notebook links genes whose expression differs by sex in Four Core Genotypes (FCG) rats to the genetic architecture of 14 human diseases, using MAGMA v1.10.
+
+**Rat gene sets (per tissue).** **SB**: sex-biased genes from the wild-type (WT) comparison. **SCE**: genes regulated by sex-chromosome complement in the FCG model. **GHE**: genes regulated by gonadal hormones in the FCG model. SCE and GHE genes are subsets of SB (two-tier definition).
+
+**Analyses.** (1) Unconditional competitive gene-set analysis, 21 sets x 14 GWAS (Section 6). (2) Conditional gene-set analysis, in which each tissue-matched set is compared with other genes from its own differential-expression analysis (Section 7).
+
+**Conventions.**
+
+- All paths are relative to the project root `/pvol-FCG/files/MAGMA` unless written in full.
+- log2FC = `-log2FoldChange` from DESeq2: **positive = higher in the female-type group** (XX / ovaries).
+- Tissue codes: SN (substantia nigra), PFC (prefrontal cortex), LUNG, LIVER, SPLEEN, KIDNEY, MUSCLE (skeletal muscle).
+- Liver has no rat expression data, so LIVER/MASLD is included only in Section 6.
+- R chunks start with `rm(list = ls())`; run each study's chunks in a fresh R session.
+
+**Software.** R (data.table, dplyr, purrr, tidyr, ggplot2, scales, ggh4x, cowplot, svglite, ragg, AnnotationDbi, org.Hs.eg.db, SummarizedExperiment, openxlsx, jsonlite), PLINK 2, MAGMA v1.10, zstd.
+
+**External files required (not created in this notebook).**
+
+| File | Used for |
+|---|---|
+| `GHE_SCE_sbgenes_by_tissue (1).RDS`, `sex_effect_by_tissue.RDS` | FCG rat DESeq2 objects, results and DEG lists (from the DGE pipeline) |
+| `ortho_rat_human_v3.RDS` | Rat-human ortholog map |
+| `pipeline/build_mixed_ld.sh` | Builds every LD reference panel used by MAGMA and its SNP-to-gene annotation |
+| `ref_GRCh38/EUR_v2/LD_ref/` | EUR-only panel (524 unrelated EUR) and `EUR.genes.annot`; build command not recorded here |
+| `ref_GRCh37/{EUR,EAS,SAS}/g1000_{eur,eas,sas}.bim` | 1000 Genomes GRCh37 (MAGMA website); used only to assign rsIDs to GRCh37 GWAS |
+| `gene_sets/FCG_v2/LIVER_sets_MAGMA.txt` | Liver gene sets; the code that built them is not in this notebook |
+
+# Workflow
+
+Steps are numbered as the sections of this notebook.
+
+## 1. FCG rat data
+
+1.1 Load the rat differential-expression results and the ortholog map.
+
+- **Input:** `GHE_SCE_sbgenes_by_tissue (1).RDS` (FCG model, per tissue: `dds`, `res_SCE`, `res_GHE`, `SCE_DEGs`, `GHE_DEGs`); `sex_effect_by_tissue.RDS` (WT model, per tissue: `dds`, `res_wt`, `sb_genes`); `ortho_rat_human_v3.RDS`
+- **Output:** R objects `GHE_SCE_rats_degs`, `sex_effect_by_tissue`, `rat_human_map`
+
+## 2. GWAS summary statistics
+
+- **Input:** GWAS Catalog FTP
+- **Output:** raw GWAS file and `-meta.yaml` in each `<Study>` folder (file names in the table in Step 4)
+
+## 3. Reference data
+
+3.1 Download 1000 Genomes GRCh38. **Output:** `ref_GRCh38/all_hg38.pgen.zst`, `all_hg38.pvar.zst`, `all_hg38.psam`
+
+3.2 Sample lists per super-population. **Input:** `ref_GRCh38/all_hg38.psam`. **Output:** `ref_GRCh38/{EUR,AFR,EAS,SAS,AMR}.keep`
+
+3.3 Decompress the genotypes and build the EUR panel. **Input:** `ref_GRCh38/all_hg38.*`, `EUR.keep`. **Output:** `ref_GRCh38/all_hg38_rs.pgen` (+ `all_hg38_rs.pvar.zst`, `all_hg38_rs.psam` symlinks), `ref_GRCh38/EUR/1000G_EUR_GRCh38.{bed,bim,fam}`
+
+3.4 Remove relatives from the EUR panel. **Input:** `ref_GRCh38/EUR/1000G_EUR_GRCh38.*`, `ref_GRCh38/all_hg38.psam`. **Output:** `ref_GRCh38/EUR/1000G_EUR_GRCh38_unrel.*`; the 524 unrelated samples in `ref_GRCh38/EUR/1000G_EUR_GRCh38.fam` are read by `build_mixed_ld.sh`
+
+3.5 Gene locations. **Input:** `gene_annotation_GRCh38/GCF_000001405.40_GRCh38.p14_genomic.gff.gz`. **Output:** `gene_annotation_GRCh38/NCBI_GRCh38.p14_gene.loc`
+
+3.6 Remove duplicated gene IDs. **Input:** `NCBI_GRCh38.p14_gene.loc`. **Output:** `gene_annotation_GRCh38/NCBI_GRCh38.p14_gene_clean.loc` (41,769 genes)
+
+3.7 Install MAGMA. **Output:** `software/magma_v1.10/magma`
+
+## 4. GWAS cleaning and MAGMA gene analysis (14 GWAS)
+
+For each GWAS: (a) inspect metadata and format; (b) build the LD panel, for multi-ancestry GWAS only; (c) clean the summary statistics; (d) run MAGMA gene analysis.
+
+- **(b)** **Input:** `pipeline/build_mixed_ld.sh`, `ref_GRCh38/all_hg38_rs.*`, `ref_GRCh38/all_hg38.psam`, `ref_GRCh38/EUR/1000G_EUR_GRCh38.fam`. **Output:** `<Study>/LD_ref/1000G_<P>_GRCh38_dedup_maf01.{bed,bim,fam}`, `<Study>/LD_ref/<P>.genes.annot`, `<Study>/LD_ref_build.log`. EUR-only GWAS use `ref_GRCh38/EUR_v2/LD_ref/1000G_EUR_GRCh38_dedup_maf01.*` and `EUR.genes.annot`.
+- **(c)** **Input:** raw GWAS file (GRCh37 rows without rsID: `ref_GRCh37/{EUR,EAS,SAS}/g1000_*.bim`). **Output:** cleaned file (`SNP`, `P`[, `N`]).
+- **(d)** **Input:** cleaned file, LD panel, `genes.annot`. **Output:** `<Study>/results/<prefix>_gene.genes.out`, `.genes.raw`, `.log`.
+
+| Section | Code | `<Study>` | Raw file | Cleaned file | LD panel `<P>` | `<prefix>` |
+|---|---|---|---|---|---|---|
+| 4.1 | PD | `PD_GWAS` | `CST90275127.tsv` | `PD_GCST90275127_MAGMA_P_FE_clean.txt` | `PDmix` | `PDmix_FE` |
+| 4.2 | LBD | `LBD_GWAS` | `CST90001390_buildGRCh38.tsv.gz` | `LBD_GCST90001390_MAGMA_P_clean.txt` | EUR_v2 | `LBD` |
+| 4.3 | SCZ | `Schizophrenia_GWAS` | `GCST90018919_buildGRCh37.tsv.gz` | `SCZ_GCST90018919_MAGMA_P_clean.txt` | `SCZ` | `SCZ` |
+| 4.4 | BD_father | `Bipolar_BioFather_GWAS` | `GCST90479577.tsv.gz` | `BDfather_GCST90479577_MAGMA_P_clean.txt` | `BDfather` | `BDfather` |
+| 4.5 | BD_mother | `Bipolar_BioMother_GWAS` | `GCST90479698.tsv.gz` | `BDmother_GCST90479698_MAGMA_P_clean.txt` | `BDmother` | `BDmother` |
+| 4.6 | Asthma | `Asthma_GWAS` | `GCST90399687.tsv.gz` | `Asthma_GCST90399687_MAGMA_P_clean.txt` | `Asthma` | `Asthma` |
+| 4.7 | COPD | `COPD_GWAS` | `GCST90399695.tsv.gz` | `COPD_GCST90399695_MAGMA_P_clean.txt` | `COPD` | `COPD` |
+| 4.8 | MASLD | `MASLD_GWAS` | `GCST90091033_buildGRCh37.tsv.gz` | `MASLD_GCST90091033_MAGMA_P_clean.txt` | EUR_v2 | `MASLD` |
+| 4.9 | Splenomegaly | `Splenomegaly_GWAS` | `GCST90480363.tsv.gz` | `Spleno_GCST90480363_MAGMA_P_clean.txt` | `Spleno` | `Spleno` |
+| 4.10 | RA | `RA_GWAS` | `GCST90480500.tsv.gz` | `RA_GCST90480500_MAGMA_P_clean.txt` | `RA` | `RA` |
+| 4.11 | SLE | `SLE_GWAS` | `GCST90558100.tsv` | `SLE_GCST90558100_MAGMA_P_clean.txt` | EUR_v2 | `SLE` |
+| 4.12 | CKD | `CKD_GWAS` | `files.txt.gz` | `CKD_GCST008065_MAGMA_P_clean.txt` | EUR_v2 | `CKD` |
+| 4.13 | DKD | `DKD_GWAS` | `files.text.gz` | `DKD_GCST005881_MAGMA_P_clean.txt` | EUR_v2 | `DKD` |
+| 4.14 | MG | `MyastheniaGravis_GWAS` | `GCST90432156.tsv` | `MG_GCST90432156_MAGMA_P_clean.txt` | EUR_v2 | `MG` |
+
+## 5. FCG_v2 gene sets
+
+- **Input:** `sex_effect_by_tissue`, `GHE_SCE_rats_degs` (Step 1.1), `ortho_rat_human_v3.RDS`, `gene_annotation_GRCh38/NCBI_GRCh38.p14_gene_clean.loc`
+- **Output:** `gene_sets/FCG_v2/<TISSUE>_sets_MAGMA.txt` (`<TISSUE>` = SN, PFC, LUNG, SPLEEN, KIDNEY, MUSCLE; set names `<TISSUE>_SB`, `<TISSUE>_SCE`, `<TISSUE>_GHE`), `gene_sets/FCG_v2/FCG_v2_set_mapping_counts.csv`, `gene_sets/FCG_v2/FCG_v2_set_mapping_detail.csv`
+
+## 6. Unconditional gene-set analysis
+
+6.1 Combine sets, write the study table, run MAGMA (21 sets x 14 GWAS). **Input:** `gene_sets/FCG_v2/{SN,PFC,LUNG,LIVER,SPLEEN,KIDNEY,MUSCLE}_sets_MAGMA.txt`, `<Study>/results/<prefix>_gene.genes.raw`. **Output:** `gene_sets/FCG_v2/ALL_sets_MAGMA.txt`, `gene_sets/FCG_v2/FCG_v2_runs.tsv`, `<Study>/results/<prefix>_gene.ALL_FCGv2.gsa.out` (+ `.log`)
+
+6.2 Results table (primary: 42 tissue-matched tests, `P_BH_primary`; exploratory: 294 tests, `P_BH_all`). **Input:** `FCG_v2_runs.tsv`, `<prefix>_gene.ALL_FCGv2.gsa.out`, `FCG_v2_set_mapping_counts.csv`. **Output:** `gene_sets/FCG_v2/FCG_v2_MAGMA_gene_set_results_all.csv` and `.xlsx`
+
+6.3 Figure: made in the manuscript R Markdown, chunk 5G (Fig 5G). **Input:** `FCG_v2_MAGMA_gene_set_results_all.csv`.
+
+6.4 MAGMA gene-level table. **Input:** `FCG_v2_runs.tsv`, `FCG_v2_set_mapping_detail.csv`, `<prefix>_gene.genes.out`. **Output:** `gene_sets/FCG_v2/FCG_v2_MAGMA_gene_level_matched_tissue.csv`
+
+6.5 Nested gene-level list. **Input:** objects from 6.4. **Output:** `gene_sets/FCG_v2/FCG_v2_MAGMA_gene_level_nested.RDS` (CSV from 6.4 rewritten with a disease column)
+
+6.6 Supplementary table. **Input:** `rat_human_map`, cleaned GWAS files, `<prefix>_gene.genes.out`, `<prefix>_gene.log`, `FCG_v2_set_mapping_counts.csv`. **Output:** `gene_sets/FCG_v2/Supplementary_Table_GWAS_summary.xlsx`
+
+## 7. Conditional gene-set analysis (liver excluded; 13 GWAS x 3 sets = 39 tests)
+
+7.1 Backgrounds (SB: all genes in the WT dds; SCE and GHE: all genes in the FCG dds). **Input:** `gene_sets/FCG_v2/<TISSUE>_sets_MAGMA.txt`, the two rat RDS files, `ortho_rat_human_v3.RDS`, `NCBI_GRCh38.p14_gene_clean.loc`. **Output:** `gene_sets/FCG_v2/<TISSUE>_<SB|SCE|GHE>_cond_MAGMA.txt` (18), `gene_sets/FCG_v2/FCG_v2_background_set_counts.csv`
+
+7.2 MAGMA conditional runs (`--model condition-hide=<TISSUE>_<CLS>_bg`). **Input:** `<TISSUE>_<CLS>_cond_MAGMA.txt`, `FCG_v2_runs.tsv`, `<prefix>_gene.genes.raw`. **Output:** `<Study>/results/<prefix>_gene.cond_{SB,SCE,GHE}.gsa.out` (+ `.log`)
+
+7.3 Comparison with the unconditional results (BH over the same 39 tests). **Input:** `FCG_v2_runs.tsv`, `<prefix>_gene.cond_{SB,SCE,GHE}.gsa.out`, `FCG_v2_MAGMA_gene_set_results_all.csv`, `FCG_v2_background_set_counts.csv`. **Output:** `gene_sets/FCG_v2/FCG_v2_MAGMA_matched_conditional_vs_original.csv` and `.xlsx`
+
+# 1. FCG rat data
+
+## 1.1 Load rat DE results and the ortholog map
+
+Loads the FCG rat differential-expression results and the rat-human ortholog map used in later sections, and prints the structure of the ortholog table.
+
+- **Input:**
+  - `GHE_SCE_sbgenes_by_tissue (1).RDS`: per tissue, FCG DESeq2 object (`dds`), results `res_SCE`, `res_GHE`, DEG lists `SCE_DEGs`, `GHE_DEGs`
+  - `sex_effect_by_tissue.RDS`: per tissue, WT DESeq2 object (`dds`), results `res_wt`, sex-biased genes `sb_genes`
+  - `ortho_rat_human_v3.RDS`: rat-human ortholog table (columns 3 and 4 renamed `rat_gene`, `human_gene`)
+- **Output:**
+  - R objects `GHE_SCE_rats_degs`, `sex_effect_by_tissue`, `rat_human_map` (used in Sections 5 and 6.6)
+
+```{r load-rat-data}
+GHE_SCE_rats_degs <- readRDS('/pvol-FCG/files/MAGMA/GHE_SCE_sbgenes_by_tissue (1).RDS')
+sex_effect_by_tissue <- readRDS('/pvol-FCG/files/MAGMA/sex_effect_by_tissue.RDS')
+
+# Load the rat-human ortholog mapping table
+rat_human_map <- readRDS(
+  "/pvol-FCG/files/MAGMA/ortho_rat_human_v3.RDS"
+)
+colnames(rat_human_map)[3] <- 'rat_gene'
+colnames(rat_human_map)[4] <- 'human_gene'
+
+# Inspect the mapping table structure
+dim(rat_human_map)
+colnames(rat_human_map)
+head(rat_human_map)
+str(rat_human_map)
+
+```
+
+# 2. GWAS summary statistics
+
+All summary statistics are from the GWAS Catalog (`https://ftp.ebi.ac.uk/pub/databases/gwas/summary_statistics/`). Each raw file and its `-meta.yaml` are stored in the study folder.
+
+| Tissue | Code | Trait | GWAS Catalog | Build | LD panel (1000G) | Sample size in MAGMA |
+|---|---|---|---|---|---|---|
+| SN | PD | Parkinson's disease | GCST90275127 | GRCh37 (rsIDs) | EUR 524 + EAS 84 + AMR 6 | N = 611,485 |
+| SN | LBD | Dementia with Lewy bodies | GCST90001390 | GRCh38 | EUR_v2 (524) | N = 6,618 |
+| PFC | SCZ | Schizophrenia | GCST90018919 | GRCh37 | EUR 524 + EAS 8 | N = 629,347 |
+| PFC | BD_father | Bipolar disorder (biological father) | GCST90479577 | GRCh38 | EUR 524 + AFR 72 + AMR 48 | per-SNP N |
+| PFC | BD_mother | Bipolar disorder (biological mother) | GCST90479698 | GRCh38 | EUR 524 + AFR 70 + AMR 52 | per-SNP N |
+| Lung | Asthma | Asthma | GCST90399687 | GRCh38 | EUR 524 + EAS 83 + AFR 20 + SAS 16 + AMR 15 | per-SNP N |
+| Lung | COPD | Chronic obstructive pulmonary disease | GCST90399695 | GRCh38 | EUR 524 + EAS 171 + AFR 18 + AMR 13 + SAS 5 | per-SNP N |
+| Liver | MASLD | Metabolic dysfunction-associated steatotic liver disease | GCST90091033 | GRCh37 | EUR_v2 (524) | N = 778,614 |
+| Spleen | Splenomegaly | Splenomegaly | GCST90480363 | GRCh38 | EUR 524 + AFR 43 + AMR 54 | per-SNP N |
+| Spleen | RA | Rheumatoid arthritis | GCST90480500 | GRCh38 | EUR 524 + AFR 120 + AMR 59 | per-SNP N |
+| Spleen | SLE | Systemic lupus erythematosus | GCST90558100 | GRCh37 | EUR_v2 (524) | N = 654,677 |
+| Kidney | CKD | Chronic kidney disease | GCST008065 | GRCh37 (rsIDs) | EUR_v2 (524) | per-SNP N |
+| Kidney | DKD | Diabetic kidney disease in diabetes | GCST005881 | GRCh37 | EUR_v2 (524) | per-SNP N |
+| Muscle | MG | Myasthenia gravis | GCST90432156 | GRCh37 | EUR_v2 (524) | N = 437,736 |
+
+Recorded download commands (run by hand in each study folder; not executed by this notebook). The commands for BD father/mother, Asthma, COPD, Splenomegaly, RA and MASLD were not recorded; their files are named as in the Workflow table.
+
+```bash
+# PD (GCST90275127) -> PD_GWAS/
+wget https://ftp.ebi.ac.uk/pub/databases/gwas/summary_statistics/GCST90275001-GCST90276000/GCST90275127/GCST90275127.tsv -O CST90275127.tsv
+wget https://ftp.ebi.ac.uk/pub/databases/gwas/summary_statistics/GCST90275001-GCST90276000/GCST90275127/GCST90275127.tsv-meta.yaml -O GCST90275127.tsv-meta.yaml
+
+# Schizophrenia (GCST90018919) -> Schizophrenia_GWAS/
+wget https://ftp.ebi.ac.uk/pub/databases/gwas/summary_statistics/GCST90018001-GCST90019000/GCST90018919/GCST90018919_buildGRCh37.tsv.gz -O GCST90018919_buildGRCh37.tsv.gz
+wget https://ftp.ebi.ac.uk/pub/databases/gwas/summary_statistics/GCST90018001-GCST90019000/GCST90018919/GCST90018919_buildGRCh37.tsv.gz-meta.yaml -O GCST90018919_buildGRCh37.tsv.gz-meta.yaml
+
+# Dementia with Lewy bodies (GCST90001390) -> LBD_GWAS/
+wget https://ftp.ebi.ac.uk/pub/databases/gwas/summary_statistics/GCST90001001-GCST90002000/GCST90001390/GCST90001390_buildGRCh38.tsv.gz -O CST90001390_buildGRCh38.tsv.gz
+
+# CKD (GCST008065) -> CKD_GWAS/
+wget https://ftp.ebi.ac.uk/pub/databases/gwas/summary_statistics/GCST008001-GCST009000/GCST008065/CKD_overall_EA_JW_20180223_nstud23.dbgap.txt.gz -O files.txt.gz
+
+# DKD (GCST005881) -> DKD_GWAS/
+wget https://ftp.ebi.ac.uk/pub/databases/gwas/summary_statistics/GCST005001-GCST006000/GCST005881/T1D-T2D_dkd.multiethnic.txt.gz -O files.text.gz
+
+# Myasthenia gravis (GCST90432156) -> MyastheniaGravis_GWAS/
+wget https://ftp.ebi.ac.uk/pub/databases/gwas/summary_statistics/GCST90432001-GCST90433000/GCST90432156/GCST90432156.tsv -O GCST90432156.tsv
+wget https://ftp.ebi.ac.uk/pub/databases/gwas/summary_statistics/GCST90432001-GCST90433000/GCST90432156/GCST90432156.tsv-meta.yaml -O GCST90432156.tsv-meta.yaml
+
+# SLE (GCST90558100) -> SLE_GWAS/
+wget http://ftp.ebi.ac.uk/pub/databases/gwas/summary_statistics/GCST90558001-GCST90559000/GCST90558100/GCST90558100.tsv -O GCST90558100.tsv
+wget http://ftp.ebi.ac.uk/pub/databases/gwas/summary_statistics/GCST90558001-GCST90559000/GCST90558100/GCST90558100.tsv-meta.yaml -O GCST90558100.tsv-meta.yaml
+```
+
+**Harmonisation (all GWAS, Section 4).** Single GRCh38 framework: variants are matched to the reference panel by rsID. GRCh37 rows without an rsID get one by chr:pos + unordered allele pair (1000G GRCh37); ambiguous positions are dropped. Fixed-effect P values. Rows are kept with a valid rsID and 0 < P <= 1; duplicated rsIDs with conflicting P (or N) are removed; row counts are checked against the raw files. **No SNPs are removed by P value**: MAGMA needs genome-wide summary statistics, because weak signals add up within genes and the non-associated genes form the baseline for the gene-set tests.
+
+# 3. Reference data and software
+
+**LD reference panel.** MAGMA needs the correlation (linkage disequilibrium, LD) between SNPs. Individual-level GWAS genotypes are not available, so LD is estimated from a public panel with similar ancestry (1000 Genomes). LD structure differs between ancestries; for example, African populations have shorter LD blocks. A mismatched panel therefore gives wrong SNP correlations. Relatives share long identical-by-descent segments that inflate LD and reduce the effective sample size, so they are removed.
+
+**Panels used by MAGMA** (`<Study>/LD_ref/1000G_<P>_GRCh38_dedup_maf01.*` and `ref_GRCh38/EUR_v2/LD_ref/`) are built by `pipeline/build_mixed_ld.sh`. The script reads only `ref_GRCh38/all_hg38_rs` (genotypes), `ref_GRCh38/all_hg38.psam` (samples) and `ref_GRCh38/EUR/1000G_EUR_GRCh38.fam` (the 524 unrelated EUR samples). It samples the other ancestries in proportion to N_eff = 4 / (1/N_case + 1/N_control) (Kim et al. 2023), removes relatives (KING >= 0.0884), keeps biallelic A/C/G/T SNPs on chr1-22 and X, removes duplicated or missing IDs, applies MAF >= 0.01 and writes the SNP-to-gene annotation (gene body, no window).
+
+## 3.1 Download 1000 Genomes (GRCh38)
+
+Downloads 1000 Genomes genotypes on GRCh38 (PLINK 2 format, rsID variant names) and the corrected sample table. Run in `ref_GRCh38/`.
+
+- **Input:**
+  - None (internet)
+- **Output:**
+  - `ref_GRCh38/all_hg38.pgen.zst`, `ref_GRCh38/all_hg38.pvar.zst`, `ref_GRCh38/all_hg38.psam`
+
+```{bash download-1000g}
+# Genotype data
+wget -O all_hg38.pgen.zst \
+'https://www.dropbox.com/s/j72j6uciq5zuzii/all_hg38.pgen.zst?dl=1'
+
+# Variant information with rsIDs
+wget -O all_hg38.pvar.zst \
+'https://www.dropbox.com/scl/fi/fn0bcm5oseyuawxfvkcpb/all_hg38_rs.pvar.zst?rlkey=przncwb78rhz4g4ukovocdxaz&dl=1'
+
+# Sample information
+wget -O all_hg38.psam \
+'https://www.dropbox.com/s/2e87z6nc4qexjjm/hg38_corrected.psam?dl=1'
+```
+
+## 3.2 Sample lists per super-population
+
+Writes one sample list per 1000 Genomes super-population (EUR, AFR, EAS, SAS, AMR).
+
+- **Input:**
+  - `ref_GRCh38/all_hg38.psam`
+- **Output:**
+  - `ref_GRCh38/{EUR,AFR,EAS,SAS,AMR}.keep`
+
+```{bash ancestry-keep-lists}
+# Create population-specific sample lists from 1000 Genomes metadata
+awk 'NR > 1 {
+    if ($5 == "EUR") print $1 > "EUR.keep"
+    if ($5 == "AFR") print $1 > "AFR.keep"
+    if ($5 == "EAS") print $1 > "EAS.keep"
+    if ($5 == "SAS") print $1 > "SAS.keep"
+    if ($5 == "AMR") print $1 > "AMR.keep"
+}' all_hg38.psam
+```
+
+## 3.3 Decompress the genotypes and build the EUR panel
+
+Decompresses the genotype file, creates the `all_hg38_rs` prefix (read by `build_mixed_ld.sh`) and builds the EUR PLINK panel of biallelic A/C/G/T SNPs.
+
+- **Input:**
+  - `ref_GRCh38/all_hg38.pgen.zst`, `all_hg38.pvar.zst`, `all_hg38.psam`, `EUR.keep`
+- **Output:**
+  - `ref_GRCh38/all_hg38_rs.pgen` (decompressed) and symlinks `all_hg38_rs.pvar.zst`, `all_hg38_rs.psam`
+  - `ref_GRCh38/EUR/1000G_EUR_GRCh38.{bed,bim,fam}`
+
+```{bash eur-panel}
+ls -lh all_hg38*
+#
+# Decompress the genotype file but keep the original .zst
+zstd -d -k all_hg38.pgen.zst -o all_hg38_rs.pgen
+ln -s all_hg38.pvar.zst all_hg38_rs.pvar.zst
+# prefix
+ln -s all_hg38.pgen.zst all_hg38_rs.pgen.zst
+ln -s all_hg38.psam all_hg38_rs.psam
+
+# Keep only biallelic variants and build the European LD reference
+plink2 \
+  --pfile all_hg38_rs vzs \
+  --keep EUR.keep \
+  --max-alleles 2 \
+  --snps-only just-acgt \
+  --make-bed \
+  --out EUR/1000G_EUR_GRCh38
+
+```
+
+## 3.4 Remove relatives from the EUR panel
+
+Removes trio children, then relatives by KING kinship (second degree or closer, estimated on a common-variant subset), giving the unrelated EUR panel (524 samples).
+
+- **Input:**
+  - `ref_GRCh38/EUR/1000G_EUR_GRCh38.{bed,bim,fam}`, `ref_GRCh38/all_hg38.psam`
+- **Output:**
+  - `ref_GRCh38/EUR/EUR_trio_children.txt`, `EUR_king.king.cutoff.out.id`
+  - `ref_GRCh38/EUR/1000G_EUR_GRCh38_unrel.{bed,bim,fam}`
+- **Note:** [CHECK] `build_mixed_ld.sh` reads `ref_GRCh38/EUR/1000G_EUR_GRCh38.fam` and expects the 524 unrelated samples, but the step that replaced the original EUR panel with the `_unrel` panel is not recorded. Verify with `wc -l ref_GRCh38/EUR/1000G_EUR_GRCh38.fam` (expect 524).
+
+```{bash eur-unrelated}
+cd /pvol-FCG/files/MAGMA/ref_GRCh38/EUR
+
+# 1) Children in trios (samples with a parent listed), EUR only
+awk 'NR == 1 {for (i = 1; i <= NF; i++) h[$i] = i; print "#IID"; next}
+     $h["SuperPop"] == "EUR" {
+       pat = $h["PAT"]; mat = $h["MAT"]
+       if ((pat != "0" && pat != "") || (mat != "0" && mat != "")) print $h["#IID"]
+     }' ../all_hg38.psam > EUR_trio_children.txt
+wc -l EUR_trio_children.txt     # expect 109 (header + 108)
+
+# 2) Remaining relatives by KING kinship (2nd degree or closer),
+#    estimated on a common-variant subset for speed
+plink2 --bfile 1000G_EUR_GRCh38 \
+  --remove EUR_trio_children.txt \
+  --maf 0.05 --thin-count 200000 --seed 1 \
+  --king-cutoff 0.0884 \
+  --out EUR_king
+
+# Check that step 2 produced the relatives list
+wc -l EUR_king.king.cutoff.out.id
+
+# 3) Build the unrelated panel (both remove lists in one flag)
+plink2 --bfile 1000G_EUR_GRCh38 \
+  --remove EUR_trio_children.txt EUR_king.king.cutoff.out.id \
+  --make-bed --out 1000G_EUR_GRCh38_unrel
+
+wc -l 1000G_EUR_GRCh38_unrel.fam   # expect roughly 500
+```
+
+## 3.5 Gene locations (NCBI GRCh38.p14)
+
+Downloads the NCBI GRCh38.p14 annotation and converts gene records to MAGMA gene-location format (Entrez ID, chromosome, start, end, strand), keeping chr1-22, X and Y.
+
+- **Input:**
+  - None (NCBI FTP)
+- **Output:**
+  - `gene_annotation_GRCh38/GCF_000001405.40_GRCh38.p14_genomic.gff.gz` (+ uncompressed `.gff`, deletable)
+  - `gene_annotation_GRCh38/NCBI_GRCh38.p14_gene.loc`
+
+```{bash gene-loc}
+cd /pvol-FCG/files/MAGMA
+
+mkdir -p gene_annotation_GRCh38
+cd gene_annotation_GRCh38
+#
+wget \
+https://ftp.ncbi.nlm.nih.gov/genomes/all/annotation_releases/9606/110/GCF_000001405.40_GRCh38.p14/GCF_000001405.40_GRCh38.p14_genomic.gff.gz
+# 
+gzip -dk GCF_000001405.40_GRCh38.p14_genomic.gff.gz
+#
+# Convert NCBI GRCh38 gene annotations to MAGMA gene-location format
+awk -F '\t' '
+BEGIN {
+    OFS="\t"
+}
+$0 !~ /^#/ && $3=="gene" {
+    chr=$1
+
+    if (chr=="NC_000001.11") c=1
+    else if (chr=="NC_000002.12") c=2
+    else if (chr=="NC_000003.12") c=3
+    else if (chr=="NC_000004.12") c=4
+    else if (chr=="NC_000005.10") c=5
+    else if (chr=="NC_000006.12") c=6
+    else if (chr=="NC_000007.14") c=7
+    else if (chr=="NC_000008.11") c=8
+    else if (chr=="NC_000009.12") c=9
+    else if (chr=="NC_000010.11") c=10
+    else if (chr=="NC_000011.10") c=11
+    else if (chr=="NC_000012.12") c=12
+    else if (chr=="NC_000013.11") c=13
+    else if (chr=="NC_000014.9") c=14
+    else if (chr=="NC_000015.10") c=15
+    else if (chr=="NC_000016.10") c=16
+    else if (chr=="NC_000017.11") c=17
+    else if (chr=="NC_000018.10") c=18
+    else if (chr=="NC_000019.10") c=19
+    else if (chr=="NC_000020.11") c=20
+    else if (chr=="NC_000021.9") c=21
+    else if (chr=="NC_000022.11") c=22
+    else if (chr=="NC_000023.11") c="X"
+    else if (chr=="NC_000024.10") c="Y"
+    else next
+
+    if (match($9, /GeneID:[0-9]+/)) {
+        geneid=substr($9, RSTART+7, RLENGTH-7)
+        print geneid, c, $4, $5, $7
+    }
+}
+' GCF_000001405.40_GRCh38.p14_genomic.gff \
+> NCBI_GRCh38.p14_gene.loc
+#
+head NCBI_GRCh38.p14_gene.loc
+```
+
+## 3.6 Remove duplicated gene IDs
+
+Lists Entrez IDs that occur twice (pseudoautosomal genes on X and Y) and keeps the X copy.
+
+- **Input:**
+  - `gene_annotation_GRCh38/NCBI_GRCh38.p14_gene.loc`
+- **Output:**
+  - `gene_annotation_GRCh38/duplicated_gene_ids.txt`
+  - `gene_annotation_GRCh38/NCBI_GRCh38.p14_gene_clean.loc`: 41,769 genes; used by every panel annotation, Section 7.1 and 8.2
+
+```{bash gene-loc-dedup}
+cut -f1 NCBI_GRCh38.p14_gene.loc |
+sort |
+uniq -d \
+> duplicated_gene_ids.txt
+
+awk '
+NR==FNR {
+    dup[$1]=1
+    next
+}
+($1 in dup) {
+    print
+}
+' duplicated_gene_ids.txt \
+  NCBI_GRCh38.p14_gene.loc |
+sort -k1,1 -k2,2 -k3,3n
+
+
+# For duplicated GeneIDs on both X and Y, retain the X-chromosome copy
+awk '
+BEGIN {
+    FS=OFS="\t"
+}
+{
+    gene=$1
+
+    if (!(gene in chr)) {
+        line[gene]=$0
+        chr[gene]=$2
+    } else {
+        # Prefer X over Y for duplicated pseudoautosomal genes
+        if ($2=="X" && chr[gene]=="Y") {
+            line[gene]=$0
+            chr[gene]=$2
+        }
+    }
+}
+END {
+    for (gene in line)
+        print line[gene]
+}
+' NCBI_GRCh38.p14_gene.loc \
+| sort -k2,2V -k3,3n \
+> NCBI_GRCh38.p14_gene_clean.loc
+```
+
+## 3.7 Install MAGMA v1.10
+
+Downloads MAGMA v1.10 and adds it to `PATH`. Run in `software/`.
+
+- **Input:**
+  - None (internet)
+- **Output:**
+  - `software/magma_v1.10/magma`
+- **Note:** The unzip step is not shown: unzip `magma_v1.10.zip` into `software/magma_v1.10/` before `chmod`.
+
+```{bash install-magma}
+#
+curl -L \
+  "https://vu.data.surfsara.nl/index.php/s/zkKbNeNOZAhFXZB/download" \
+  -o magma_v1.10.zip
+#
+mkdir -p magma_v1.10
+#
+chmod +x magma_v1.10/magma
+#
+./magma_v1.10/magma # see "No arguments specified. Please consult manual for usage instructions."
+
+# add to PATH
+echo 'export PATH="/pvol-FCG/files/MAGMA/software/magma_v1.10:$PATH"' >> ~/.bashrc
+source ~/.bashrc
+```
+
+# 4. GWAS cleaning and MAGMA gene analysis
+
+Each GWAS follows the same four steps: (a) inspect metadata and format; (b) build the LD panel, for multi-ancestry GWAS only; (c) clean the summary statistics; (d) run MAGMA gene analysis. File names for every study are listed in the Workflow table (Step 4).
+
+MAGMA gene analysis uses the SNP-wise mean model and assigns SNPs to the gene body without a window. It combines all SNPs in a gene into one gene-level Z and P, accounting for LD. `N=` is used for a constant sample size and `ncol=N` for a per-SNP sample-size column. Runs are started in the background (`nohup`); check the `.log` for `End time`.
+
+## 4.1 Parkinson's disease (SN)
+
+### 4.1.1 PD: clean the summary statistics
+
+Keeps rsID and the fixed-effect P value (consistent with the other GWAS). The file has rsIDs, so no position mapping is needed. Duplicated rsIDs: identical records keep one copy; conflicting P (or N) drop all copies, because the correct value cannot be identified. The row count read is checked against the raw file, and the written file against the retained rows.
+
+- **Input:**
+  - `PD_GWAS/CST90275127.tsv` (GRCh37 with rsIDs; `rs_id` col 17, `p_value_fe` col 11)
+- **Output:**
+  - `PD_GWAS/PD_GCST90275127_MAGMA_P_FE_clean.txt` (`SNP`, `P`)
+
+```{r pd-clean}
+rm(list = ls())
+library(data.table)
+
+pd_dir <- "/pvol-FCG/files/MAGMA/PD_GWAS"
+f_in   <- file.path(pd_dir, "CST90275127.tsv")
+n_expected <- 8938152
+
+# Read rs_id (col 17) and p_value_fe (col 11); fixed-effect P for consistency with other GWAS
+pd <- fread(f_in, select = c(17, 11), na.strings = c("NA", ""), quote = "")
+setnames(pd, c("SNP", "P"))
+n_raw <- nrow(pd)
+stopifnot(n_raw == n_expected)
+str(pd)   # P should be numeric
+
+# Valid rsIDs and valid p-values
+pd <- pd[grepl("^rs[0-9]+$", SNP) & !is.na(P) & P > 0 & P <= 1]
+n_valid <- nrow(pd)
+
+# Duplicated rsIDs: identical P -> keep one; conflicting P -> drop all copies
+conflict <- pd[, .(n = .N, n_p = uniqueN(P)), by = SNP][n > 1 & n_p > 1, SNP]
+pd <- unique(pd[!SNP %in% conflict], by = "SNP")
+
+cat("Raw:", n_raw, "| valid:", n_valid,
+    "| conflicting duplicates removed:", length(conflict),
+    "| final:", nrow(pd), "\n")
+
+out_file <- file.path(pd_dir, "PD_GCST90275127_MAGMA_P_FE_clean.txt")
+fwrite(pd, out_file, sep = "\t")
+
+# Verify the written file matches the filtered table (header + rows)
+n_written <- as.integer(system(sprintf("wc -l < %s", out_file), intern = TRUE))
+stopifnot(n_written == nrow(pd) + 1)
+```
+
+### 4.1.2 PD: build the LD panel
+
+Runs `build_mixed_ld.sh` in the background: all 524 EUR plus EAS 84 + AMR 6 (proportional to N_eff), followed by QC and SNP-to-gene annotation.
+
+- **Input:**
+  - `pipeline/build_mixed_ld.sh`, `ref_GRCh38/all_hg38_rs.*`, `ref_GRCh38/all_hg38.psam`, `ref_GRCh38/EUR/1000G_EUR_GRCh38.fam`
+- **Output:**
+  - `PD_GWAS/LD_ref/1000G_PDmix_GRCh38_dedup_maf01.{bed,bim,fam}`
+  - `PD_GWAS/LD_ref/PDmix.genes.annot`
+  - `PD_GWAS/LD_ref_build.log`
+
+```{bash pdmix-panel}
+# Make sure no other build is running
+jobs; pgrep -af build_mixed_ld
+ls /pvol-FCG/files/MAGMA/PD_GWAS/LD_ref 2>/dev/null   # should not exist yet
+
+nohup bash /pvol-FCG/files/MAGMA/pipeline/build_mixed_ld.sh \
+  /pvol-FCG/files/MAGMA/PD_GWAS PDmix EAS:84 AMR:6 \
+  > /pvol-FCG/files/MAGMA/PD_GWAS/LD_ref_build.log 2>&1 &
+```
+
+### 4.1.3 PD: MAGMA gene analysis
+
+Runs MAGMA gene analysis with the PDmix panel and constant N = 611,485 (no per-SNP N).
+
+- **Input:**
+  - `PD_GWAS/PD_GCST90275127_MAGMA_P_FE_clean.txt`
+  - LD panel bfile and `PD_GWAS/LD_ref/PDmix.genes.annot`
+- **Output:**
+  - `PD_GWAS/results/PDmix_FE_gene.genes.out` (gene-level Z and P)
+  - `PD_GWAS/results/PDmix_FE_gene.genes.raw` (input to Sections 6-7)
+  - `PD_GWAS/results/PDmix_FE_gene.log`
+
+```{bash pd-gene}
+MAGMA=/pvol-FCG/files/MAGMA/software/magma_v1.10/magma
+X=/pvol-FCG/files/MAGMA/PD_GWAS
+mkdir -p $X/results
+
+# Make sure no other MAGMA run for this study is active
+jobs; pgrep -af "magma.*PDmix"
+
+nohup $MAGMA \
+  --bfile $X/LD_ref/1000G_PDmix_GRCh38_dedup_maf01 \
+  --pval $X/PD_GCST90275127_MAGMA_P_FE_clean.txt N=611485 \
+  --gene-annot $X/LD_ref/PDmix.genes.annot \
+  --out $X/results/PDmix_FE_gene \
+  > /dev/null 2>&1 &
+```
+
+## 4.2 Dementia with Lewy bodies (SN)
+
+### 4.2.1 LBD: copy raw files and inspect format
+
+Copies the raw LBD files from the folder of the first (superseded) LBD run into `LBD_GWAS/`, then prints the header, first rows, line count and field count.
+
+- **Input:**
+  - `LBD_GCST90001390_results/CST90001390_buildGRCh38.tsv.gz` and `-meta.yaml`
+- **Output:**
+  - `LBD_GWAS/CST90001390_buildGRCh38.tsv.gz` and `-meta.yaml`
+- **Note:** Once the copy exists, `LBD_GCST90001390_results/` can be deleted, but this chunk then cannot be re-run.
+
+```{bash lbd-inspect}
+cd /pvol-FCG/files/MAGMA
+mkdir -p LBD_GWAS/results
+OLD=LBD_GCST90001390_results
+
+# Copy (not move) the raw files into the new study folder
+cp $OLD/CST90001390_buildGRCh38.tsv.gz $OLD/CST90001390_buildGRCh38.tsv.gz-meta.yaml LBD_GWAS/
+cd LBD_GWAS
+F=CST90001390_buildGRCh38.tsv.gz
+
+# Header with column numbers, first rows, total lines and field count per line
+zcat $F | head -n 1 | tr '\t' '\n' | cat -n
+zcat $F | head -n 3
+zcat $F | wc -l
+zcat $F | awk -F'\t' '{print NF}' | sort | uniq -c
+```
+
+### 4.2.2 LBD: clean the summary statistics
+
+Keeps rsID and P. Duplicated rsIDs: identical records keep one copy; conflicting P (or N) drop all copies, because the correct value cannot be identified. The row count read is checked against the raw file, and the written file against the retained rows.
+
+- **Input:**
+  - `LBD_GWAS/CST90001390_buildGRCh38.tsv.gz` (GRCh38; `variant_id` and `p_value` located by name)
+- **Output:**
+  - `LBD_GWAS/LBD_GCST90001390_MAGMA_P_clean.txt` (`SNP`, `P`)
+
+```{r lbd-clean}
+rm(list = ls())
+library(data.table)
+
+lbd_dir <- "/pvol-FCG/files/MAGMA/LBD_GWAS"
+gz_file <- file.path(lbd_dir, "CST90001390_buildGRCh38.tsv.gz")
+
+# Confirm temporary files go to the large disk
+stopifnot(startsWith(tempdir(), "/pvol-FCG/files/MAGMA/R_tmp"))
+
+# Header check: rsID and p-value columns located by name
+hdr <- strsplit(system(sprintf("zcat %s | head -n 1", gz_file), intern = TRUE), "\t")[[1]]
+print(hdr)
+id_col <- which(hdr == "variant_id"); p_col <- which(hdr == "p_value")
+stopifnot(length(id_col) == 1, length(p_col) == 1)
+
+# Expected number of data rows (total lines minus header)
+n_expected <- as.integer(system(sprintf("zcat %s | wc -l", gz_file), intern = TRUE)) - 1
+
+# Extract the two columns only
+cmd <- sprintf("zcat %s | awk -F'\\t' 'BEGIN {OFS = \"\\t\"} {print $%d, $%d}'", gz_file, id_col, p_col)
+lbd <- fread(cmd = cmd, na.strings = c("#NA", "NA", ""), quote = "")
+setnames(lbd, c("SNP", "P"))
+n_raw <- nrow(lbd)
+stopifnot(n_raw == n_expected)
+str(lbd)   # P should be numeric
+lbd[, table(grepl("^rs[0-9]+$", SNP))]   # share of valid rsIDs
+
+# Valid rsIDs and valid p-values
+lbd <- lbd[grepl("^rs[0-9]+$", SNP) & !is.na(P) & P > 0 & P <= 1]
+n_valid <- nrow(lbd)
+
+# Duplicated rsIDs: identical P -> keep one; conflicting P -> drop all copies
+conflict <- lbd[, .(n = .N, n_p = uniqueN(P)), by = SNP][n > 1 & n_p > 1, SNP]
+lbd <- unique(lbd[!SNP %in% conflict], by = "SNP")
+
+cat("Raw:", n_raw, "| valid:", n_valid,
+    "| conflicting duplicates removed:", length(conflict),
+    "| final:", nrow(lbd), "\n")
+
+out_file <- file.path(lbd_dir, "LBD_GCST90001390_MAGMA_P_clean.txt")
+fwrite(lbd, out_file, sep = "\t")
+
+# Verify the written file matches the filtered table (header + rows)
+n_written <- as.integer(system(sprintf("wc -l < %s", out_file), intern = TRUE))
+stopifnot(n_written == nrow(lbd) + 1)
+```
+
+### 4.2.3 LBD: MAGMA gene analysis
+
+Prints the per-chromosome share of panel SNPs present in the cleaned GWAS (rates should be similar across chromosomes), then runs MAGMA gene analysis with the EUR_v2 panel and constant N = 6,618 (2,591 cases + 4,027 controls).
+
+- **Input:**
+  - `LBD_GWAS/LBD_GCST90001390_MAGMA_P_clean.txt`
+  - LD panel bfile and `ref_GRCh38/EUR_v2/LD_ref/EUR.genes.annot`
+- **Output:**
+  - `LBD_GWAS/results/LBD_gene.genes.out` (gene-level Z and P)
+  - `LBD_GWAS/results/LBD_gene.genes.raw` (input to Sections 6-7)
+  - `LBD_GWAS/results/LBD_gene.log`
+
+```{bash lbd-gene}
+MAGMA=/pvol-FCG/files/MAGMA/software/magma_v1.10/magma
+X=/pvol-FCG/files/MAGMA/LBD_GWAS
+E=/pvol-FCG/files/MAGMA/ref_GRCh38/EUR_v2/LD_ref
+
+# Per-chromosome match rate against EUR_v2
+awk 'NR == FNR {if (FNR > 1) s[$1]; next} {t[$1]++; if ($2 in s) m[$1]++}
+     END {for (k in t) printf "%s\t%d\t%d\t%.1f%%\n", k, t[k], m[k], 100*m[k]/t[k]}' \
+  $X/LBD_GCST90001390_MAGMA_P_clean.txt $E/1000G_EUR_GRCh38_dedup_maf01.bim | sort -V
+
+# Gene analysis (run once the match rate looks fine); constant N: 2,591 cases + 4,027 controls
+jobs; pgrep -af "magma.*LBD"
+nohup $MAGMA \
+  --bfile $E/1000G_EUR_GRCh38_dedup_maf01 \
+  --pval $X/LBD_GCST90001390_MAGMA_P_clean.txt N=6618 \
+  --gene-annot $E/EUR.genes.annot \
+  --out $X/results/LBD_gene \
+  > /dev/null 2>&1 &
+```
+
+## 4.3 Schizophrenia (PFC)
+
+### 4.3.1 SCZ: inspect metadata and format
+
+Read-only check of genome build, ancestry, sample sizes, column layout, total line count and field count per line. These values set the column numbers and `n_expected` used in the cleaning chunk.
+
+- **Input:**
+  - `Schizophrenia_GWAS/GCST90018919_buildGRCh37.tsv.gz` and `-meta.yaml`
+- **Output:**
+  - None (printed)
+
+```{bash scz-inspect-1}
+cd /pvol-FCG/files/MAGMA/Schizophrenia_GWAS
+F=GCST90018919_buildGRCh37.tsv.gz
+
+# Build, ancestry and sample sizes
+grep -E "genome_assembly|sample_ancestry_category:|sample_size|author_notes" -A2 $F-meta.yaml | grep -v "^--"
+
+# Header with column numbers, and first rows
+zcat $F | head -n 1 | tr '\t' '\n' | cat -n
+zcat $F | head -n 3
+
+# Total lines (n_expected = this - 1) and field count per line
+zcat $F | wc -l
+zcat $F | awk -F'\t' '{print NF}' | sort | uniq -c
+```
+
+### 4.3.2 SCZ: build the LD panel
+
+Runs `build_mixed_ld.sh` in the background: all 524 EUR plus EAS 8 (proportional to N_eff), followed by QC and SNP-to-gene annotation.
+
+- **Input:**
+  - `pipeline/build_mixed_ld.sh`, `ref_GRCh38/all_hg38_rs.*`, `ref_GRCh38/all_hg38.psam`, `ref_GRCh38/EUR/1000G_EUR_GRCh38.fam`
+- **Output:**
+  - `Schizophrenia_GWAS/LD_ref/1000G_SCZ_GRCh38_dedup_maf01.{bed,bim,fam}`
+  - `Schizophrenia_GWAS/LD_ref/SCZ.genes.annot`
+  - `Schizophrenia_GWAS/LD_ref_build.log`
+
+```{bash scz-panel}
+# Make sure no other build is running and no old LD_ref exists
+jobs; pgrep -af build_mixed_ld
+ls /pvol-FCG/files/MAGMA/Schizophrenia_GWAS/LD_ref 2>/dev/null   # should print nothing
+
+nohup bash /pvol-FCG/files/MAGMA/pipeline/build_mixed_ld.sh \
+  /pvol-FCG/files/MAGMA/Schizophrenia_GWAS SCZ EAS:8 \
+  > /pvol-FCG/files/MAGMA/Schizophrenia_GWAS/LD_ref_build.log 2>&1 &
+```
+
+### 4.3.3 SCZ: clean the summary statistics
+
+Keeps valid rsIDs from the file and assigns rsIDs to the rest by chr:pos + unordered allele pair, using the EUR + EAS GRCh37 reference; ambiguous positions are dropped. Duplicated rsIDs: identical records keep one copy; conflicting P (or N) drop all copies, because the correct value cannot be identified. The row count read is checked against the raw file, and the written file against the retained rows.
+
+- **Input:**
+  - `Schizophrenia_GWAS/GCST90018919_buildGRCh37.tsv.gz` (GRCh37; most `variant_id` values missing)
+  - `ref_GRCh37/{EUR,EAS}/g1000_{eur,eas}.bim`
+- **Output:**
+  - `Schizophrenia_GWAS/SCZ_GCST90018919_MAGMA_P_clean.txt` (`SNP`, `P`)
+
+```{r scz-clean}
+rm(list = ls())
+library(data.table)
+
+scz_dir <- "/pvol-FCG/files/MAGMA/Schizophrenia_GWAS"
+gz_file <- file.path(scz_dir, "GCST90018919_buildGRCh37.tsv.gz")
+n_expected <- 25843027
+
+# Confirm temporary files go to the large disk
+stopifnot(startsWith(tempdir(), "/pvol-FCG/files/MAGMA/R_tmp"))
+
+# ---- 1. Read chr (1), bp (2), effect allele (3), other allele (4), p_value (8), variant_id (9) ----
+cmd <- sprintf(
+  "zcat %s | awk -F'\\t' 'BEGIN {OFS = \"\\t\"} {print $1, $2, $3, $4, $8, $9}'",
+  gz_file
+)
+scz <- fread(cmd = cmd, na.strings = c("#NA", "NA", ""), quote = "",
+             colClasses = c("character", "integer", "character", "character", "numeric", "character"))
+setnames(scz, c("CHR", "BP", "A1", "A2", "P", "ID"))
+n_raw <- nrow(scz)
+stopifnot(n_raw == n_expected)
+table(scz$CHR, useNA = "ifany")   # chromosome coding in the GWAS
+
+# Valid p-values first
+scz <- scz[!is.na(P) & P > 0 & P <= 1]
+n_valid_p <- nrow(scz)
+
+# ---- 2. GRCh37 lookup table from the 1000G reference (EUR + EAS) ----
+ref_files <- list.files("/pvol-FCG/files/MAGMA/ref_GRCh37", pattern = "^g1000_(eur|eas)\\.bim$",
+                        recursive = TRUE, full.names = TRUE)
+print(ref_files)
+stopifnot(length(ref_files) == 2)
+
+norm_chr <- function(x) {
+  x <- toupper(sub("^chr", "", as.character(x), ignore.case = TRUE))
+  x[x == "X"] <- "23"
+  x
+}
+# Unordered allele pair, e.g. "A_G" for both A/G and G/A
+allele_key <- function(a, b) ifelse(a < b, paste(a, b, sep = "_"), paste(b, a, sep = "_"))
+
+ref <- rbindlist(lapply(ref_files, fread, header = FALSE, select = c(1, 2, 4, 5, 6),
+                        col.names = c("CHR", "SNP", "BP", "R1", "R2"),
+                        colClasses = list(character = c(1, 2, 5, 6), integer = 4)))
+ref <- unique(ref[grepl("^rs[0-9]+$", SNP)])
+ref[, `:=`(CHR = norm_chr(CHR), AK = allele_key(toupper(R1), toupper(R2)))]
+ref <- unique(ref[, .(CHR, BP, AK, SNP)])
+
+# Positions + alleles mapping to more than one rsID are ambiguous -> dropped
+ref <- ref[, if (.N == 1) .SD, by = .(CHR, BP, AK)]
+
+# ---- 3. Assign rsIDs: keep valid rsIDs from the file, map the rest by chr:pos:alleles ----
+scz[, `:=`(CHR = norm_chr(CHR), AK = allele_key(toupper(A1), toupper(A2)))]
+has_rs <- grepl("^rs[0-9]+$", scz$ID)
+n_rs_in_file <- sum(has_rs)
+
+to_map <- scz[!has_rs]
+mapped <- merge(to_map, ref, by = c("CHR", "BP", "AK"))   # inner join: unmapped rows are dropped
+mapped[, ID := SNP]
+
+scz <- rbind(scz[has_rs, .(SNP = ID, P)], mapped[, .(SNP = ID, P)])
+n_with_rsid <- nrow(scz)
+
+# ---- 4. Duplicated rsIDs: identical P -> keep one; conflicting P -> drop all copies ----
+conflict <- scz[, .(n = .N, n_p = uniqueN(P)), by = SNP][n > 1 & n_p > 1, SNP]
+scz <- unique(scz[!SNP %in% conflict], by = "SNP")
+
+cat("Raw:", n_raw,
+    "| valid P:", n_valid_p,
+    "| rsID in file:", n_rs_in_file,
+    "| mapped by chr:pos:alleles:", nrow(mapped), "of", nrow(to_map),
+    "| conflicting duplicates removed:", length(conflict),
+    "| final:", nrow(scz), "\n")
+
+out_file <- file.path(scz_dir, "SCZ_GCST90018919_MAGMA_P_clean.txt")
+fwrite(scz, out_file, sep = "\t")
+
+# Verify the written file matches the filtered table (header + rows)
+n_written <- as.integer(system(sprintf("wc -l < %s", out_file), intern = TRUE))
+stopifnot(n_written == nrow(scz) + 1)
+```
+
+### 4.3.4 SCZ: MAGMA gene analysis
+
+Runs MAGMA gene analysis with the SCZ panel and constant N = 629,347.
+
+- **Input:**
+  - `Schizophrenia_GWAS/SCZ_GCST90018919_MAGMA_P_clean.txt`
+  - LD panel bfile and `Schizophrenia_GWAS/LD_ref/SCZ.genes.annot`
+- **Output:**
+  - `Schizophrenia_GWAS/results/SCZ_gene.genes.out` (gene-level Z and P)
+  - `Schizophrenia_GWAS/results/SCZ_gene.genes.raw` (input to Sections 6-7)
+  - `Schizophrenia_GWAS/results/SCZ_gene.log`
+
+```{bash scz-gene}
+MAGMA=/pvol-FCG/files/MAGMA/software/magma_v1.10/magma
+X=/pvol-FCG/files/MAGMA/Schizophrenia_GWAS
+mkdir -p $X/results
+
+# Make sure no other MAGMA run for this study is active
+jobs; pgrep -af "magma.*SCZ"
+
+# Constant N (no per-SNP N column): N=629347, not ncol=N
+nohup $MAGMA \
+  --bfile $X/LD_ref/1000G_SCZ_GRCh38_dedup_maf01 \
+  --pval $X/SCZ_GCST90018919_MAGMA_P_clean.txt N=629347 \
+  --gene-annot $X/LD_ref/SCZ.genes.annot \
+  --out $X/results/SCZ_gene \
+  > /dev/null 2>&1 &
+```
+
+## 4.4 Bipolar disorder, biological father (PFC)
+
+### 4.4.1 BD father: inspect metadata and format
+
+Read-only check of genome build, ancestry, sample sizes, column layout, total line count and field count per line. These values set the column numbers and `n_expected` used in the cleaning chunk.
+
+- **Input:**
+  - `Bipolar_BioFather_GWAS/GCST90479577.tsv.gz` and `-meta.yaml`
+- **Output:**
+  - None (printed)
+
+```{bash bd-father-inspect-1}
+cd /pvol-FCG/files/MAGMA/Bipolar_BioFather_GWAS
+
+# Genome build, ancestry, sample size
+grep -n -i -E "assembly|build|ancestry|sample_size|case|control|trait|author|pubmed" GCST90479577.tsv.gz-meta.yaml
+
+# Column names (numbered) and first rows
+zcat GCST90479577.tsv.gz | head -1 | tr '\t' '\n' | cat -n
+zcat GCST90479577.tsv.gz | head -3
+
+# Number of variants and chromosomes present
+zcat GCST90479577.tsv.gz | tail -n +2 | wc -l
+zcat GCST90479577.tsv.gz | tail -n +2 | cut -f1 | sort -V | uniq -c | head -30
+```
+
+### 4.4.2 BD father: ancestry sample sizes
+
+Prints the per-ancestry sample sizes from the metadata, which set the panel composition (AFR 72, AMR 48).
+
+- **Input:**
+  - `Bipolar_BioFather_GWAS/GCST90479577.tsv.gz-meta.yaml`
+- **Output:**
+  - None (printed)
+
+```{bash bdf-ancestry}
+grep -iE -A3 "ancestry|sample_size|case_count|control_count|genome_assembly|is_harmonised" GCST90479577.tsv.gz-meta.yaml
+# The lines below are pasted command output, not code; commented out so the chunk runs.
+# genome_assembly: GRCh38
+# coordinate_system: 1-based
+# genotyping_technology:
+#   - Genome-wide genotyping array
+# --
+#   - sample_ancestry_category:
+#       - African American or Afro-Caribbean
+#     sample_size: 55505
+#     case_control_study: true
+#   - sample_ancestry_category:
+#       - European
+#     sample_size: 315668
+#     case_control_study: true
+#   - sample_ancestry_category:
+#       - Hispanic or Latin American
+#     sample_size: 29314
+#     case_control_study: true
+# sex: NR
+#
+# --
+# is_harmonised: false
+# is_sorted: false
+```
+
+### 4.4.3 BD father: build the LD panel
+
+Runs `build_mixed_ld.sh` in the background: all 524 EUR plus AFR 72 + AMR 48 (proportional to N_eff), followed by QC and SNP-to-gene annotation.
+
+- **Input:**
+  - `pipeline/build_mixed_ld.sh`, `ref_GRCh38/all_hg38_rs.*`, `ref_GRCh38/all_hg38.psam`, `ref_GRCh38/EUR/1000G_EUR_GRCh38.fam`
+- **Output:**
+  - `Bipolar_BioFather_GWAS/LD_ref/1000G_BDfather_GRCh38_dedup_maf01.{bed,bim,fam}`
+  - `Bipolar_BioFather_GWAS/LD_ref/BDfather.genes.annot`
+  - `Bipolar_BioFather_GWAS/LD_ref_build.log`
+
+```{bash bdfather-panel}
+jobs; pgrep -af build_mixed_ld
+
+nohup bash /pvol-FCG/files/MAGMA/pipeline/build_mixed_ld.sh \
+  /pvol-FCG/files/MAGMA/Bipolar_BioFather_GWAS BDfather AFR:72 AMR:48 \
+  > /pvol-FCG/files/MAGMA/Bipolar_BioFather_GWAS/LD_ref_build.log 2>&1 &
+```
+
+### 4.4.4 BD father: clean the summary statistics
+
+Keeps rsID, P and per-SNP N. Duplicated rsIDs: identical records keep one copy; conflicting P (or N) drop all copies, because the correct value cannot be identified. The row count read is checked against the raw file, and the written file against the retained rows.
+
+- **Input:**
+  - `Bipolar_BioFather_GWAS/GCST90479577.tsv.gz` (`rsid` col 9, `p_value` col 8, `n` col 13)
+- **Output:**
+  - `Bipolar_BioFather_GWAS/BDfather_GCST90479577_MAGMA_P_clean.txt` (`SNP`, `P`, `N`)
+
+```{r bdf-clean}
+library(data.table)
+
+bd_dir  <- "/pvol-FCG/files/MAGMA/Bipolar_BioFather_GWAS"
+gz_file <- file.path(bd_dir, "GCST90479577.tsv.gz")
+
+# Extract rsid (col 9), p_value (col 8) and n (col 13) only
+cmd <- sprintf(
+  "zcat %s | awk -F'\\t' 'BEGIN {OFS = \"\\t\"} {print $9, $8, $13}'",
+  gz_file
+)
+bd <- fread(cmd = cmd, na.strings = c("#NA", "NA", ""), quote = "")
+setnames(bd, c("SNP", "P", "N"))
+n_raw <- nrow(bd)
+
+# Must equal the number of data rows in the file
+stopifnot(n_raw == 26964422)
+
+# Valid rsIDs, valid p-values and a positive sample size
+bd <- bd[grepl("^rs[0-9]+$", SNP) & !is.na(P) & P > 0 & P <= 1 & !is.na(N) & N > 0]
+n_valid <- nrow(bd)
+
+# Duplicated rsIDs: identical records -> keep one; conflicting P or N -> drop all copies
+conflict <- bd[, .(n = .N, n_rec = uniqueN(.SD)), by = SNP, .SDcols = c("P", "N")][n > 1 & n_rec > 1, SNP]
+bd <- unique(bd[!SNP %in% conflict], by = "SNP")
+
+cat("Raw:", n_raw, "| valid:", n_valid,
+    "| conflicting duplicates removed:", length(conflict),
+    "| final:", nrow(bd), "\n")
+
+fwrite(bd, file.path(bd_dir, "BDfather_GCST90479577_MAGMA_P_clean.txt"), sep = "\t")
+```
+
+### 4.4.5 BD father: MAGMA gene analysis
+
+Runs MAGMA gene analysis with the BDfather panel and per-SNP N (`ncol=N`).
+
+- **Input:**
+  - `Bipolar_BioFather_GWAS/BDfather_GCST90479577_MAGMA_P_clean.txt`
+  - LD panel bfile and `Bipolar_BioFather_GWAS/LD_ref/BDfather.genes.annot`
+- **Output:**
+  - `Bipolar_BioFather_GWAS/results/BDfather_gene.genes.out` (gene-level Z and P)
+  - `Bipolar_BioFather_GWAS/results/BDfather_gene.genes.raw` (input to Sections 6-7)
+  - `Bipolar_BioFather_GWAS/results/BDfather_gene.log`
+
+```{bash bdf-gene}
+cd /pvol-FCG/files/MAGMA
+MAGMA=/pvol-FCG/files/MAGMA/software/magma_v1.10/magma
+BD=Bipolar_BioFather_GWAS
+mkdir -p $BD/results
+
+nohup $MAGMA \
+  --bfile $BD/LD_ref/1000G_BDfather_GRCh38_dedup_maf01 \
+  --pval $BD/BDfather_GCST90479577_MAGMA_P_clean.txt ncol=N \
+  --gene-annot $BD/LD_ref/BDfather.genes.annot \
+  --out $BD/results/BDfather_gene > /dev/null 2>&1 &
+```
+
+## 4.5 Bipolar disorder, biological mother (PFC)
+
+### 4.5.1 BD mother: inspect metadata and format
+
+Read-only check of genome build, ancestry, sample sizes, column layout, total line count and field count per line. These values set the column numbers and `n_expected` used in the cleaning chunk.
+
+- **Input:**
+  - `Bipolar_BioMother_GWAS/GCST90479698.tsv.gz` and `-meta.yaml` (header compared with BD father)
+- **Output:**
+  - None (printed)
+
+```{bash bd-mother-inspect-1}
+cd /pvol-FCG/files/MAGMA/Bipolar_BioMother_GWAS
+ls
+
+# Build and ancestry sample sizes
+grep -iE -A3 "genome_assembly|sample_ancestry|sample_size" GCST90479698.tsv.gz-meta.yaml
+
+# Is the header identical to BD father? (prints "identical" if so)
+diff <(zcat GCST90479698.tsv.gz | head -n 1) \
+     <(zcat ../Bipolar_BioFather_GWAS/GCST90479577.tsv.gz | head -n 1) \
+  && echo "header identical to BD father"
+
+# Total lines (header included) and field-count check
+zcat GCST90479698.tsv.gz | wc -l
+zcat GCST90479698.tsv.gz | awk -F'\t' '{print NF}' | sort | uniq -c
+```
+
+### 4.5.2 BD mother: build the LD panel
+
+Runs `build_mixed_ld.sh` in the background: all 524 EUR plus AFR 70 + AMR 52 (proportional to N_eff), followed by QC and SNP-to-gene annotation.
+
+- **Input:**
+  - `pipeline/build_mixed_ld.sh`, `ref_GRCh38/all_hg38_rs.*`, `ref_GRCh38/all_hg38.psam`, `ref_GRCh38/EUR/1000G_EUR_GRCh38.fam`
+- **Output:**
+  - `Bipolar_BioMother_GWAS/LD_ref/1000G_BDmother_GRCh38_dedup_maf01.{bed,bim,fam}`
+  - `Bipolar_BioMother_GWAS/LD_ref/BDmother.genes.annot`
+  - `Bipolar_BioMother_GWAS/LD_ref_build.log`
+
+```{bash bdmother-panel}
+nohup bash /pvol-FCG/files/MAGMA/pipeline/build_mixed_ld.sh \
+  /pvol-FCG/files/MAGMA/Bipolar_BioMother_GWAS BDmother AFR:70 AMR:52 \
+  > /pvol-FCG/files/MAGMA/Bipolar_BioMother_GWAS/LD_ref_build.log 2>&1 &
+```
+
+### 4.5.3 BD mother: clean the summary statistics
+
+Keeps rsID, P and per-SNP N. Duplicated rsIDs: identical records keep one copy; conflicting P (or N) drop all copies, because the correct value cannot be identified. The row count read is checked against the raw file, and the written file against the retained rows.
+
+- **Input:**
+  - `Bipolar_BioMother_GWAS/GCST90479698.tsv.gz` (`rsid` col 9, `p_value` col 8, `n` col 13)
+- **Output:**
+  - `Bipolar_BioMother_GWAS/BDmother_GCST90479698_MAGMA_P_clean.txt` (`SNP`, `P`, `N`)
+
+```{r bdm-clean}
+library(data.table)
+
+bm_dir  <- "/pvol-FCG/files/MAGMA/Bipolar_BioMother_GWAS"
+gz_file <- file.path(bm_dir, "GCST90479698.tsv.gz")
+n_expected <- 26964422
+
+# Confirm temporary files go to the large disk
+stopifnot(startsWith(tempdir(), "/pvol-FCG/files/MAGMA/R_tmp"))
+
+# Extract rsid (col 9), p_value (col 8) and n (col 13) only
+cmd <- sprintf(
+  "zcat %s | awk -F'\\t' 'BEGIN {OFS = \"\\t\"} {print $9, $8, $13}'",
+  gz_file
+)
+bm <- fread(cmd = cmd, na.strings = c("#NA", "NA", ""), quote = "")
+setnames(bm, c("SNP", "P", "N"))
+n_raw <- nrow(bm)
+stopifnot(n_raw == n_expected)
+
+# Valid rsIDs, valid p-values and a positive sample size
+bm <- bm[grepl("^rs[0-9]+$", SNP) & !is.na(P) & P > 0 & P <= 1 & !is.na(N) & N > 0]
+n_valid <- nrow(bm)
+
+# Duplicated rsIDs: identical records -> keep one; conflicting P or N -> drop all copies
+conflict <- bm[, .(n = .N, n_rec = uniqueN(.SD)), by = SNP, .SDcols = c("P", "N")][n > 1 & n_rec > 1, SNP]
+bm <- unique(bm[!SNP %in% conflict], by = "SNP")
+
+cat("Raw:", n_raw, "| valid:", n_valid,
+    "| conflicting duplicates removed:", length(conflict),
+    "| final:", nrow(bm), "\n")
+sort(table(bm$N), decreasing = TRUE)[1:5]
+
+fwrite(bm, file.path(bm_dir, "BDmother_GCST90479698_MAGMA_P_clean.txt"), sep = "\t")
+```
+
+### 4.5.4 BD mother: MAGMA gene analysis
+
+Runs MAGMA gene analysis with the BDmother panel and per-SNP N (`ncol=N`).
+
+- **Input:**
+  - `Bipolar_BioMother_GWAS/BDmother_GCST90479698_MAGMA_P_clean.txt`
+  - LD panel bfile and `Bipolar_BioMother_GWAS/LD_ref/BDmother.genes.annot`
+- **Output:**
+  - `Bipolar_BioMother_GWAS/results/BDmother_gene.genes.out` (gene-level Z and P)
+  - `Bipolar_BioMother_GWAS/results/BDmother_gene.genes.raw` (input to Sections 6-7)
+  - `Bipolar_BioMother_GWAS/results/BDmother_gene.log`
+
+```{bash bdm-gene}
+cd /pvol-FCG/files/MAGMA
+MAGMA=/pvol-FCG/files/MAGMA/software/magma_v1.10/magma
+BM=Bipolar_BioMother_GWAS
+mkdir -p $BM/results
+
+nohup $MAGMA \
+  --bfile $BM/LD_ref/1000G_BDmother_GRCh38_dedup_maf01 \
+  --pval $BM/BDmother_GCST90479698_MAGMA_P_clean.txt ncol=N \
+  --gene-annot $BM/LD_ref/BDmother.genes.annot \
+  --out $BM/results/BDmother_gene > /dev/null 2>&1 &
+```
+
+## 4.6 Asthma (lung)
+
+### 4.6.1 Asthma: inspect metadata and format
+
+Read-only check of genome build, ancestry, sample sizes, column layout, total line count and field count per line. These values set the column numbers and `n_expected` used in the cleaning chunk.
+
+- **Input:**
+  - `Asthma_GWAS/GCST90399687.tsv.gz` and `-meta.yaml`
+- **Output:**
+  - None (printed)
+
+```{bash asthma-inspect-1}
+cd /pvol-FCG/files/MAGMA/Asthma_GWAS
+F=GCST90399687.tsv.gz
+
+# Build, ancestry, sample counts
+cat $F-meta.yaml
+
+# Header and first rows
+zcat $F | head -n 3
+
+# Total lines (n_expected = this - 1) and field count per line
+zcat $F | wc -l
+zcat $F | awk -F'\t' '{print NF}' | sort | uniq -c
+```
+
+### 4.6.2 Asthma: build the LD panel
+
+Runs `build_mixed_ld.sh` in the background: all 524 EUR plus EAS 83 + AFR 20 + SAS 16 + AMR 15 (proportional to N_eff), followed by QC and SNP-to-gene annotation.
+
+- **Input:**
+  - `pipeline/build_mixed_ld.sh`, `ref_GRCh38/all_hg38_rs.*`, `ref_GRCh38/all_hg38.psam`, `ref_GRCh38/EUR/1000G_EUR_GRCh38.fam`
+- **Output:**
+  - `Asthma_GWAS/LD_ref/1000G_Asthma_GRCh38_dedup_maf01.{bed,bim,fam}`
+  - `Asthma_GWAS/LD_ref/Asthma.genes.annot`
+  - `Asthma_GWAS/LD_ref_build.log`
+
+```{bash asthma-panel}
+# Make sure no other build is running
+jobs; pgrep -af build_mixed_ld
+
+nohup bash /pvol-FCG/files/MAGMA/pipeline/build_mixed_ld.sh \
+  /pvol-FCG/files/MAGMA/Asthma_GWAS Asthma EAS:83 AFR:20 SAS:16 AMR:15 \
+  > /pvol-FCG/files/MAGMA/Asthma_GWAS/LD_ref_build.log 2>&1 &
+```
+
+### 4.6.3 Asthma: clean the summary statistics
+
+Keeps rsID and P; per-SNP N = N_case + N_ctrl. Duplicated rsIDs: identical records keep one copy; conflicting P (or N) drop all copies, because the correct value cannot be identified. The row count read is checked against the raw file, and the written file against the retained rows.
+
+- **Input:**
+  - `Asthma_GWAS/GCST90399687.tsv.gz` (`rs_id` col 10, `p_value` col 8, `N_case` col 17, `N_ctrl` col 11)
+- **Output:**
+  - `Asthma_GWAS/Asthma_GCST90399687_MAGMA_P_clean.txt` (`SNP`, `P`, `N`)
+
+```{r asthma-clean}
+rm(list = ls())
+library(data.table)
+
+as_dir  <- "/pvol-FCG/files/MAGMA/Asthma_GWAS"
+gz_file <- file.path(as_dir, "GCST90399687.tsv.gz")
+n_expected <- 39407073
+
+# Confirm temporary files go to the large disk
+stopifnot(startsWith(tempdir(), "/pvol-FCG/files/MAGMA/R_tmp"))
+
+# Extract rs_id (col 10), p_value (col 8), N_case (col 17) and N_ctrl (col 11)
+cmd <- sprintf(
+  "zcat %s | awk -F'\\t' 'BEGIN {OFS = \"\\t\"} {print $10, $8, $17, $11}'",
+  gz_file
+)
+as <- fread(cmd = cmd, na.strings = c("#NA", "NA", ""), quote = "")
+setnames(as, c("SNP", "P", "N_case", "N_ctrl"))
+n_raw <- nrow(as)
+stopifnot(n_raw == n_expected)
+str(as)   # P, N_case and N_ctrl should be numeric/integer
+
+# Per-SNP total sample size
+as[, N := N_case + N_ctrl]
+as[, c("N_case", "N_ctrl") := NULL]
+
+# Valid rsIDs, valid p-values and a positive sample size
+as <- as[grepl("^rs[0-9]+$", SNP) & !is.na(P) & P > 0 & P <= 1 & !is.na(N) & N > 0]
+n_valid <- nrow(as)
+
+# Duplicated rsIDs: identical records -> keep one; conflicting P or N -> drop all copies
+conflict <- as[, .(n = .N, n_rec = uniqueN(.SD)), by = SNP, .SDcols = c("P", "N")][n > 1 & n_rec > 1, SNP]
+as <- unique(as[!SNP %in% conflict], by = "SNP")
+
+cat("Raw:", n_raw, "| valid:", n_valid,
+    "| conflicting duplicates removed:", length(conflict),
+    "| final:", nrow(as), "\n")
+summary(as$N)
+quantile(as$N, c(0.01, 0.1, 0.5, 0.9))
+
+out_file <- file.path(as_dir, "Asthma_GCST90399687_MAGMA_P_clean.txt")
+fwrite(as, out_file, sep = "\t")
+
+# Verify the written file matches the filtered table (header + rows)
+n_written <- as.integer(system(sprintf("wc -l < %s", out_file), intern = TRUE))
+stopifnot(n_written == nrow(as) + 1)
+```
+
+### 4.6.4 Asthma: MAGMA gene analysis
+
+Runs MAGMA gene analysis with the Asthma panel and per-SNP N (`ncol=N`).
+
+- **Input:**
+  - `Asthma_GWAS/Asthma_GCST90399687_MAGMA_P_clean.txt`
+  - LD panel bfile and `Asthma_GWAS/LD_ref/Asthma.genes.annot`
+- **Output:**
+  - `Asthma_GWAS/results/Asthma_gene.genes.out` (gene-level Z and P)
+  - `Asthma_GWAS/results/Asthma_gene.genes.raw` (input to Sections 6-7)
+  - `Asthma_GWAS/results/Asthma_gene.log`
+
+```{bash asthma-gene}
+MAGMA=/pvol-FCG/files/MAGMA/software/magma_v1.10/magma
+X=/pvol-FCG/files/MAGMA/Asthma_GWAS
+mkdir -p $X/results
+
+# Make sure no other MAGMA run for this study is active
+jobs; pgrep -af "magma.*Asthma"
+
+nohup $MAGMA \
+  --bfile $X/LD_ref/1000G_Asthma_GRCh38_dedup_maf01 \
+  --pval $X/Asthma_GCST90399687_MAGMA_P_clean.txt ncol=N \
+  --gene-annot $X/LD_ref/Asthma.genes.annot \
+  --out $X/results/Asthma_gene \
+  > /dev/null 2>&1 &
+```
+
+## 4.7 COPD (lung)
+
+### 4.7.1 COPD: inspect metadata and format
+
+Read-only check of genome build, ancestry, sample sizes, column layout, total line count and field count per line. These values set the column numbers and `n_expected` used in the cleaning chunk.
+
+- **Input:**
+  - `COPD_GWAS/GCST90399695.tsv.gz` and `-meta.yaml`
+  - GWAS Catalog REST API (per-ancestry case/control counts)
+- **Output:**
+  - None (printed)
+
+```{bash copd-inspect-1}
+cd /pvol-FCG/files/MAGMA/COPD_GWAS
+F=GCST90399695.tsv.gz
+
+# Build and ancestry
+grep -E "genome_assembly|sample_ancestry_category|sample_size" -A1 $F-meta.yaml | grep -v "^--"
+
+# Header must match the Asthma file exactly
+diff <(zcat $F | head -n 1) <(zcat ../Asthma_GWAS/GCST90399687.tsv.gz | head -n 1) && echo "HEADER IDENTICAL"
+
+# Total lines (n_expected = this - 1) and field count per line
+zcat $F | wc -l
+zcat $F | awk -F'\t' '{print NF}' | sort | uniq -c
+
+# Per-ancestry case/control counts (needed for the panel)
+curl -s https://www.ebi.ac.uk/gwas/rest/api/studies/GCST90399695 \
+  | grep -oE '"initialSampleSize" *: *"[^"]*"'
+```
+
+### 4.7.2 COPD: build the LD panel
+
+Runs `build_mixed_ld.sh` in the background: all 524 EUR plus EAS 171 + AFR 18 + AMR 13 + SAS 5 (proportional to N_eff), followed by QC and SNP-to-gene annotation.
+
+- **Input:**
+  - `pipeline/build_mixed_ld.sh`, `ref_GRCh38/all_hg38_rs.*`, `ref_GRCh38/all_hg38.psam`, `ref_GRCh38/EUR/1000G_EUR_GRCh38.fam`
+- **Output:**
+  - `COPD_GWAS/LD_ref/1000G_COPD_GRCh38_dedup_maf01.{bed,bim,fam}`
+  - `COPD_GWAS/LD_ref/COPD.genes.annot`
+  - `COPD_GWAS/LD_ref_build.log`
+
+```{bash copd-panel}
+jobs; pgrep -af build_mixed_ld
+
+nohup bash /pvol-FCG/files/MAGMA/pipeline/build_mixed_ld.sh \
+  /pvol-FCG/files/MAGMA/COPD_GWAS COPD EAS:171 AFR:18 AMR:13 SAS:5 \
+  > /pvol-FCG/files/MAGMA/COPD_GWAS/LD_ref_build.log 2>&1 &
+```
+
+### 4.7.3 COPD: clean the summary statistics
+
+Keeps rsID and P; per-SNP N = N_case + N_ctrl. Duplicated rsIDs: identical records keep one copy; conflicting P (or N) drop all copies, because the correct value cannot be identified. The row count read is checked against the raw file, and the written file against the retained rows.
+
+- **Input:**
+  - `COPD_GWAS/GCST90399695.tsv.gz` (same layout as Asthma; header checked)
+- **Output:**
+  - `COPD_GWAS/COPD_GCST90399695_MAGMA_P_clean.txt` (`SNP`, `P`, `N`)
+
+```{r copd-clean}
+rm(list = ls())
+library(data.table)
+
+cp_dir  <- "/pvol-FCG/files/MAGMA/COPD_GWAS"
+gz_file <- file.path(cp_dir, "GCST90399695.tsv.gz")
+
+# Confirm temporary files go to the large disk
+stopifnot(startsWith(tempdir(), "/pvol-FCG/files/MAGMA/R_tmp"))
+
+# Header must match the Asthma layout: p_value col 8, rs_id col 10, N_ctrl col 11, N_case col 17
+hdr <- strsplit(system(sprintf("zcat %s | head -n 1", gz_file), intern = TRUE), "\t")[[1]]
+print(hdr)
+stopifnot(length(hdr) == 17,
+          hdr[8] == "p_value", hdr[10] == "rs_id",
+          hdr[11] == "N_ctrl", hdr[17] == "N_case")
+
+# Expected number of data rows (total lines minus header)
+n_expected <- as.integer(system(sprintf("zcat %s | wc -l", gz_file), intern = TRUE)) - 1
+n_expected
+
+# Extract rs_id, p_value, N_case and N_ctrl
+cmd <- sprintf(
+  "zcat %s | awk -F'\\t' 'BEGIN {OFS = \"\\t\"} {print $10, $8, $17, $11}'",
+  gz_file
+)
+cp <- fread(cmd = cmd, na.strings = c("#NA", "NA", ""), quote = "")
+setnames(cp, c("SNP", "P", "N_case", "N_ctrl"))
+n_raw <- nrow(cp)
+stopifnot(n_raw == n_expected)
+str(cp)   # P, N_case and N_ctrl should be numeric/integer
+
+# Per-SNP total sample size
+cp[, N := N_case + N_ctrl]
+cp[, c("N_case", "N_ctrl") := NULL]
+
+# Valid rsIDs, valid p-values and a positive sample size
+cp <- cp[grepl("^rs[0-9]+$", SNP) & !is.na(P) & P > 0 & P <= 1 & !is.na(N) & N > 0]
+n_valid <- nrow(cp)
+
+# Duplicated rsIDs: identical records -> keep one; conflicting P or N -> drop all copies
+conflict <- cp[, .(n = .N, n_rec = uniqueN(.SD)), by = SNP, .SDcols = c("P", "N")][n > 1 & n_rec > 1, SNP]
+cp <- unique(cp[!SNP %in% conflict], by = "SNP")
+
+cat("Raw:", n_raw, "| valid:", n_valid,
+    "| conflicting duplicates removed:", length(conflict),
+    "| final:", nrow(cp), "\n")
+summary(cp$N)
+
+out_file <- file.path(cp_dir, "COPD_GCST90399695_MAGMA_P_clean.txt")
+fwrite(cp, out_file, sep = "\t")
+
+# Verify the written file matches the filtered table (header + rows)
+n_written <- as.integer(system(sprintf("wc -l < %s", out_file), intern = TRUE))
+stopifnot(n_written == nrow(cp) + 1)
+```
+
+### 4.7.4 COPD: MAGMA gene analysis
+
+Runs MAGMA gene analysis with the COPD panel and per-SNP N (`ncol=N`).
+
+- **Input:**
+  - `COPD_GWAS/COPD_GCST90399695_MAGMA_P_clean.txt`
+  - LD panel bfile and `COPD_GWAS/LD_ref/COPD.genes.annot`
+- **Output:**
+  - `COPD_GWAS/results/COPD_gene.genes.out` (gene-level Z and P)
+  - `COPD_GWAS/results/COPD_gene.genes.raw` (input to Sections 6-7)
+  - `COPD_GWAS/results/COPD_gene.log`
+
+```{bash copd-gene}
+MAGMA=/pvol-FCG/files/MAGMA/software/magma_v1.10/magma
+X=/pvol-FCG/files/MAGMA/COPD_GWAS
+mkdir -p $X/results
+
+# Make sure no other MAGMA run for this study is active
+jobs; pgrep -af "magma.*COPD"
+
+nohup $MAGMA \
+  --bfile $X/LD_ref/1000G_COPD_GRCh38_dedup_maf01 \
+  --pval $X/COPD_GCST90399695_MAGMA_P_clean.txt ncol=N \
+  --gene-annot $X/LD_ref/COPD.genes.annot \
+  --out $X/results/COPD_gene \
+  > /dev/null 2>&1 &
+```
+
+## 4.8 MASLD (liver)
+
+No rat liver expression data are available, so MASLD is used only in Section 6.
+
+### 4.8.1 MASLD: inspect metadata and format
+
+Read-only check of genome build, ancestry, sample sizes, column layout, total line count and field count per line. These values set the column numbers and `n_expected` used in the cleaning chunk.
+
+- **Input:**
+  - `MASLD_GWAS/GCST90091033_buildGRCh37.tsv.gz`, `-meta.yaml`, `download.log`
+- **Output:**
+  - None (printed)
+- **Note:** Also checks gzip integrity and the genome build (rs7903146 at chr10:114758349 on GRCh37).
+
+```{bash masld-inspect-1}
+cd /pvol-FCG/files/MAGMA/MASLD_GWAS
+F=GCST90091033_buildGRCh37.tsv.gz
+
+# Download complete and file intact
+tail -n 2 download.log
+gzip -t $F && echo "GZIP OK"
+
+# Build, ancestry, sample size
+grep -E "genome_assembly|sample_ancestry_category:|sample_size" -A1 $F-meta.yaml | grep -v "^--"
+
+# Header with column numbers, first rows, total lines, field count
+zcat $F | head -n 1 | tr '\t' '\n' | cat -n
+zcat $F | head -n 3
+zcat $F | wc -l
+zcat $F | awk -F'\t' '{print NF}' | sort | uniq -c
+
+# Build check: rs7903146 is chr10:114758349 on GRCh37
+zcat $F | awk -F'\t' '$1 == 10 && $2 == 114758349'
+```
+
+### 4.8.2 MASLD: clean the summary statistics
+
+Keeps rsIDs from the file and maps the rest by chr:pos + allele pair (EUR GRCh37 reference). Duplicated rsIDs: identical records keep one copy; conflicting P (or N) drop all copies, because the correct value cannot be identified. The row count read is checked against the raw file, and the written file against the retained rows.
+
+- **Input:**
+  - `MASLD_GWAS/GCST90091033_buildGRCh37.tsv.gz` (`variant_id` col 1, `p_value` col 9)
+  - `ref_GRCh37/EUR/g1000_eur.bim` (rows without an rsID)
+- **Output:**
+  - `MASLD_GWAS/MASLD_GCST90091033_MAGMA_P_clean.txt` (`SNP`, `P`)
+
+```{r masld-clean}
+rm(list = ls())
+library(data.table)
+
+ml_dir  <- "/pvol-FCG/files/MAGMA/MASLD_GWAS"
+gz_file <- file.path(ml_dir, "GCST90091033_buildGRCh37.tsv.gz")
+n_expected <- 6797908
+
+# Confirm temporary files go to the large disk
+stopifnot(startsWith(tempdir(), "/pvol-FCG/files/MAGMA/R_tmp"))
+
+# ---- 1. Read variant_id (1), chr (2), bp (3), effect allele (4), other allele (5), p_value (9) ----
+cmd <- sprintf(
+  "zcat %s | awk -F'\\t' 'BEGIN {OFS = \"\\t\"} {print $1, $2, $3, $4, $5, $9}'",
+  gz_file
+)
+ml <- fread(cmd = cmd, na.strings = c("#NA", "NA", ""), quote = "",
+            colClasses = c("character", "character", "integer", "character", "character", "numeric"))
+setnames(ml, c("ID", "CHR", "BP", "A1", "A2", "P"))
+n_raw <- nrow(ml)
+stopifnot(n_raw == n_expected)
+str(ml)
+
+# ID formats and chromosome coding
+ml[, has_rs := grepl("^rs[0-9]+$", ID)]
+print(ml[, .N, by = has_rs])
+print(head(ml[has_rs == FALSE, ID], 5))
+table(ml$CHR, useNA = "ifany")
+
+# Valid p-values
+ml <- ml[!is.na(P) & P > 0 & P <= 1]
+n_valid <- nrow(ml)
+
+# ---- 2. GRCh37 lookup for rows without an rsID (EUR reference) ----
+norm_chr <- function(x) {
+  x <- toupper(sub("^chr", "", as.character(x), ignore.case = TRUE))
+  x[x == "X"] <- "23"
+  x
+}
+# Unordered allele pair, e.g. "A_G" for both A/G and G/A
+allele_key <- function(a, b) ifelse(a < b, paste(a, b, sep = "_"), paste(b, a, sep = "_"))
+
+to_map <- ml[has_rs == FALSE]
+if (nrow(to_map) > 0) {
+  ref_file <- list.files("/pvol-FCG/files/MAGMA/ref_GRCh37", pattern = "^g1000_eur\\.bim$",
+                         recursive = TRUE, full.names = TRUE)
+  stopifnot(length(ref_file) == 1)
+  ref <- fread(ref_file, header = FALSE, select = c(1, 2, 4, 5, 6),
+               col.names = c("CHR", "SNP", "BP", "R1", "R2"),
+               colClasses = list(character = c(1, 2, 5, 6), integer = 4))
+  ref <- ref[grepl("^rs[0-9]+$", SNP)]
+  ref[, `:=`(CHR = norm_chr(CHR), AK = allele_key(toupper(R1), toupper(R2)))]
+  ref <- unique(ref[, .(CHR, BP, AK, SNP)])
+  ref <- ref[, if (.N == 1) .SD, by = .(CHR, BP, AK)]   # drop ambiguous positions
+
+  to_map[, `:=`(CHR = norm_chr(CHR), AK = allele_key(toupper(A1), toupper(A2)))]
+  mapped <- merge(to_map, ref, by = c("CHR", "BP", "AK"))
+} else {
+  mapped <- data.table(SNP = character(), P = numeric())
+}
+
+# ---- 3. Combine rsIDs from the file with mapped IDs ----
+ml <- rbind(ml[has_rs == TRUE, .(SNP = ID, P)], mapped[, .(SNP, P)])
+
+# ---- 4. Duplicated rsIDs: identical P -> keep one; conflicting P -> drop all copies ----
+conflict <- ml[, .(n = .N, n_p = uniqueN(P)), by = SNP][n > 1 & n_p > 1, SNP]
+ml <- unique(ml[!SNP %in% conflict], by = "SNP")
+
+cat("Raw:", n_raw, "| valid P:", n_valid,
+    "| non-rsID rows:", nrow(to_map), "| mapped:", nrow(mapped),
+    "| conflicting duplicates removed:", length(conflict),
+    "| final:", nrow(ml), "\n")
+
+out_file <- file.path(ml_dir, "MASLD_GCST90091033_MAGMA_P_clean.txt")
+fwrite(ml, out_file, sep = "\t")
+
+# Verify the written file matches the filtered table (header + rows)
+n_written <- as.integer(system(sprintf("wc -l < %s", out_file), intern = TRUE))
+stopifnot(n_written == nrow(ml) + 1)
+```
+
+### 4.8.3 MASLD: MAGMA gene analysis
+
+Prints the per-chromosome share of panel SNPs present in the cleaned GWAS (rates should be similar across chromosomes), then runs MAGMA gene analysis with the EUR_v2 panel and constant N = 778,614.
+
+- **Input:**
+  - `MASLD_GWAS/MASLD_GCST90091033_MAGMA_P_clean.txt`
+  - LD panel bfile and `ref_GRCh38/EUR_v2/LD_ref/EUR.genes.annot`
+- **Output:**
+  - `MASLD_GWAS/results/MASLD_gene.genes.out` (gene-level Z and P)
+  - `MASLD_GWAS/results/MASLD_gene.genes.raw` (input to Sections 6-7)
+  - `MASLD_GWAS/results/MASLD_gene.log`
+
+```{bash masld-gene}
+MAGMA=/pvol-FCG/files/MAGMA/software/magma_v1.10/magma
+X=/pvol-FCG/files/MAGMA/MASLD_GWAS
+E=/pvol-FCG/files/MAGMA/ref_GRCh38/EUR_v2/LD_ref
+
+# Per-chromosome match rate against EUR_v2
+awk 'NR == FNR {if (FNR > 1) s[$1]; next} {t[$1]++; if ($2 in s) m[$1]++}
+     END {for (k in t) printf "%s\t%d\t%d\t%.1f%%\n", k, t[k], m[k], 100*m[k]/t[k]}' \
+  $X/MASLD_GCST90091033_MAGMA_P_clean.txt $E/1000G_EUR_GRCh38_dedup_maf01.bim | sort -V
+
+# Gene analysis (run once the match rate looks fine)
+mkdir -p $X/results
+jobs; pgrep -af "magma.*MASLD"
+nohup $MAGMA \
+  --bfile $E/1000G_EUR_GRCh38_dedup_maf01 \
+  --pval $X/MASLD_GCST90091033_MAGMA_P_clean.txt N=778614 \
+  --gene-annot $E/EUR.genes.annot \
+  --out $X/results/MASLD_gene \
+  > /dev/null 2>&1 &
+```
+
+## 4.9 Splenomegaly (spleen)
+
+### 4.9.1 Splenomegaly: inspect metadata and format
+
+Read-only check of genome build, ancestry, sample sizes, column layout, total line count and field count per line. These values set the column numbers and `n_expected` used in the cleaning chunk.
+
+- **Input:**
+  - `Splenomegaly_GWAS/GCST90480363.tsv.gz` and `-meta.yaml`
+- **Output:**
+  - None (printed)
+- **Note:** Also prints the share of rsIDs per chromosome.
+
+```{bash splenomegaly-inspect-1}
+cd /pvol-FCG/files/MAGMA/Splenomegaly_GWAS
+F=GCST90480363.tsv.gz
+
+# Build and ancestry sample sizes
+grep -iE -A3 "genome_assembly|sample_ancestry|sample_size" $F-meta.yaml
+
+# Same header as the BD files?
+diff <(zcat $F | head -n 1) <(zcat ../Bipolar_BioFather_GWAS/GCST90479577.tsv.gz | head -n 1) \
+  && echo "header identical to BD father"
+
+# Total lines (header included) and field-count check
+zcat $F | wc -l
+zcat $F | awk -F'\t' '{print NF}' | sort | uniq -c
+
+# rsID share per chromosome over the whole file (rsid = column 9 if the header matches)
+zcat $F | awk -F'\t' 'NR > 1 {t[$1]++; if ($9 ~ /^rs[0-9]+$/) n[$1]++}
+  END {for (k in t) printf "%s\t%d\t%.1f%%\n", k, t[k], 100 * n[k] / t[k]}' | sort -V
+```
+
+### 4.9.2 Splenomegaly: build the LD panel
+
+Runs `build_mixed_ld.sh` in the background: all 524 EUR plus AFR 43 + AMR 54 (proportional to N_eff), followed by QC and SNP-to-gene annotation.
+
+- **Input:**
+  - `pipeline/build_mixed_ld.sh`, `ref_GRCh38/all_hg38_rs.*`, `ref_GRCh38/all_hg38.psam`, `ref_GRCh38/EUR/1000G_EUR_GRCh38.fam`
+- **Output:**
+  - `Splenomegaly_GWAS/LD_ref/1000G_Spleno_GRCh38_dedup_maf01.{bed,bim,fam}`
+  - `Splenomegaly_GWAS/LD_ref/Spleno.genes.annot`
+  - `Splenomegaly_GWAS/LD_ref_build.log`
+
+```{bash spleno-panel}
+jobs; pgrep -af build_mixed_ld
+
+nohup bash /pvol-FCG/files/MAGMA/pipeline/build_mixed_ld.sh \
+  /pvol-FCG/files/MAGMA/Splenomegaly_GWAS Spleno AFR:43 AMR:54 \
+  > /pvol-FCG/files/MAGMA/Splenomegaly_GWAS/LD_ref_build.log 2>&1 &
+```
+
+### 4.9.3 Splenomegaly: clean the summary statistics
+
+Keeps rsID, P and per-SNP N. Duplicated rsIDs: identical records keep one copy; conflicting P (or N) drop all copies, because the correct value cannot be identified. The row count read is checked against the raw file, and the written file against the retained rows.
+
+- **Input:**
+  - `Splenomegaly_GWAS/GCST90480363.tsv.gz` (`rsid` col 9, `p_value` col 8, `n` col 13)
+- **Output:**
+  - `Splenomegaly_GWAS/Spleno_GCST90480363_MAGMA_P_clean.txt` (`SNP`, `P`, `N`)
+
+```{r spleno-clean}
+rm(list = ls())   # fresh session, as in the other cleaning chunks
+library(data.table)
+
+sp_dir  <- "/pvol-FCG/files/MAGMA/Splenomegaly_GWAS"
+gz_file <- file.path(sp_dir, "GCST90480363.tsv.gz")
+n_expected <- 27516019
+
+stopifnot(startsWith(tempdir(), "/pvol-FCG/files/MAGMA/R_tmp"))
+cmd <- sprintf(
+  "zcat %s | awk -F'\\t' 'BEGIN {OFS = \"\\t\"} {print $9, $8, $13}'",
+  gz_file
+)
+sp <- fread(cmd = cmd, na.strings = c("#NA", "NA", ""), quote = "")
+setnames(sp, c("SNP", "P", "N"))
+n_raw <- nrow(sp)
+stopifnot(n_raw == n_expected, nrow(sp) == n_raw)   # confirm sp is the unfiltered table
+
+# Valid rsIDs, valid p-values and a positive sample size
+sp <- sp[grepl("^rs[0-9]+$", SNP) & !is.na(P) & P > 0 & P <= 1 & !is.na(N) & N > 0]
+n_valid <- nrow(sp)
+
+# Duplicated rsIDs: identical records -> keep one; conflicting P or N -> drop all copies
+conflict <- sp[, .(n = .N, n_rec = uniqueN(.SD)), by = SNP, .SDcols = c("P", "N")][n > 1 & n_rec > 1, SNP]
+sp <- unique(sp[!SNP %in% conflict], by = "SNP")
+
+cat("Raw:", n_raw, "| valid:", n_valid,
+    "| conflicting duplicates removed:", length(conflict),
+    "| final:", nrow(sp), "\n")
+sort(table(sp$N), decreasing = TRUE)
+
+out_file <- file.path(sp_dir, "Spleno_GCST90480363_MAGMA_P_clean.txt")
+fwrite(sp, out_file, sep = "\t")
+
+# Verify the written file matches the filtered table (header + rows)
+n_written <- as.integer(system(sprintf("wc -l < %s", out_file), intern = TRUE))
+stopifnot(n_written == nrow(sp) + 1)
+```
+
+### 4.9.4 Splenomegaly: MAGMA gene analysis
+
+Runs MAGMA gene analysis with the Spleno panel and per-SNP N (`ncol=N`).
+
+- **Input:**
+  - `Splenomegaly_GWAS/Spleno_GCST90480363_MAGMA_P_clean.txt`
+  - LD panel bfile and `Splenomegaly_GWAS/LD_ref/Spleno.genes.annot`
+- **Output:**
+  - `Splenomegaly_GWAS/results/Spleno_gene.genes.out` (gene-level Z and P)
+  - `Splenomegaly_GWAS/results/Spleno_gene.genes.raw` (input to Sections 6-7)
+  - `Splenomegaly_GWAS/results/Spleno_gene.log`
+
+```{bash spleno-gene}
+MAGMA=/pvol-FCG/files/MAGMA/software/magma_v1.10/magma
+X=/pvol-FCG/files/MAGMA/Splenomegaly_GWAS
+mkdir -p $X/results
+
+# Make sure no other MAGMA run for this study is active before launching
+jobs; pgrep -af "magma.*Spleno"
+
+nohup $MAGMA \
+  --bfile $X/LD_ref/1000G_Spleno_GRCh38_dedup_maf01 \
+  --pval $X/Spleno_GCST90480363_MAGMA_P_clean.txt ncol=N \
+  --gene-annot $X/LD_ref/Spleno.genes.annot \
+  --out $X/results/Spleno_gene \
+  > /dev/null 2>&1 &
+```
+
+## 4.10 Rheumatoid arthritis (spleen)
+
+### 4.10.1 RA: inspect metadata and format
+
+Read-only check of genome build, ancestry, sample sizes, column layout, total line count and field count per line. These values set the column numbers and `n_expected` used in the cleaning chunk.
+
+- **Input:**
+  - `RA_GWAS/GCST90480500.tsv.gz` and `-meta.yaml` (header compared with Splenomegaly)
+- **Output:**
+  - None (printed)
+
+```{bash ra-inspect-1}
+cd /pvol-FCG/files/MAGMA/RA_GWAS
+
+# Build, ancestry and case/control counts
+cat GCST90480500.tsv.gz-meta.yaml
+
+# Header must match the Splenomegaly file exactly (rsid col 9, p_value col 8, n col 13)
+diff <(zcat GCST90480500.tsv.gz | head -n 1) \
+     <(zcat ../Splenomegaly_GWAS/GCST90480363.tsv.gz | head -n 1) && echo "HEADER IDENTICAL"
+zcat GCST90480500.tsv.gz | head -n 3
+
+# Total lines (n_expected = this - 1)
+zcat GCST90480500.tsv.gz | wc -l
+```
+
+### 4.10.2 RA: build the LD panel
+
+Runs `build_mixed_ld.sh` in the background: all 524 EUR plus AFR 120 + AMR 59 (proportional to N_eff), followed by QC and SNP-to-gene annotation.
+
+- **Input:**
+  - `pipeline/build_mixed_ld.sh`, `ref_GRCh38/all_hg38_rs.*`, `ref_GRCh38/all_hg38.psam`, `ref_GRCh38/EUR/1000G_EUR_GRCh38.fam`
+- **Output:**
+  - `RA_GWAS/LD_ref/1000G_RA_GRCh38_dedup_maf01.{bed,bim,fam}`
+  - `RA_GWAS/LD_ref/RA.genes.annot`
+  - `RA_GWAS/LD_ref_build.log`
+
+```{bash ra-panel}
+# Make sure no other build is running
+jobs; pgrep -af build_mixed_ld
+
+nohup bash /pvol-FCG/files/MAGMA/pipeline/build_mixed_ld.sh \
+  /pvol-FCG/files/MAGMA/RA_GWAS RA AFR:120 AMR:59 \
+  > /pvol-FCG/files/MAGMA/RA_GWAS/LD_ref_build.log 2>&1 &
+```
+
+### 4.10.3 RA: clean the summary statistics
+
+Keeps rsID, P and per-SNP N. Duplicated rsIDs: identical records keep one copy; conflicting P (or N) drop all copies, because the correct value cannot be identified. The row count read is checked against the raw file, and the written file against the retained rows.
+
+- **Input:**
+  - `RA_GWAS/GCST90480500.tsv.gz` (`rsid` col 9, `p_value` col 8, `n` col 13)
+- **Output:**
+  - `RA_GWAS/RA_GCST90480500_MAGMA_P_clean.txt` (`SNP`, `P`, `N`)
+
+```{r ra-clean}
+rm(list = ls())
+library(data.table)
+
+ra_dir  <- "/pvol-FCG/files/MAGMA/RA_GWAS"
+gz_file <- file.path(ra_dir, "GCST90480500.tsv.gz")
+n_expected <- 27516036
+
+# Confirm temporary files go to the large disk
+stopifnot(startsWith(tempdir(), "/pvol-FCG/files/MAGMA/R_tmp"))
+
+# Extract rsid (col 9), p_value (col 8) and n (col 13) only
+cmd <- sprintf(
+  "zcat %s | awk -F'\\t' 'BEGIN {OFS = \"\\t\"} {print $9, $8, $13}'",
+  gz_file
+)
+ra <- fread(cmd = cmd, na.strings = c("#NA", "NA", ""), quote = "")
+setnames(ra, c("SNP", "P", "N"))
+n_raw <- nrow(ra)
+stopifnot(n_raw == n_expected)
+
+# Valid rsIDs, valid p-values and a positive sample size
+ra <- ra[grepl("^rs[0-9]+$", SNP) & !is.na(P) & P > 0 & P <= 1 & !is.na(N) & N > 0]
+n_valid <- nrow(ra)
+
+# Duplicated rsIDs: identical records -> keep one; conflicting P or N -> drop all copies
+conflict <- ra[, .(n = .N, n_rec = uniqueN(.SD)), by = SNP, .SDcols = c("P", "N")][n > 1 & n_rec > 1, SNP]
+ra <- unique(ra[!SNP %in% conflict], by = "SNP")
+
+cat("Raw:", n_raw, "| valid:", n_valid,
+    "| conflicting duplicates removed:", length(conflict),
+    "| final:", nrow(ra), "\n")
+sort(table(ra$N), decreasing = TRUE)
+
+out_file <- file.path(ra_dir, "RA_GCST90480500_MAGMA_P_clean.txt")
+fwrite(ra, out_file, sep = "\t")
+
+# Verify the written file matches the filtered table (header + rows)
+n_written <- as.integer(system(sprintf("wc -l < %s", out_file), intern = TRUE))
+stopifnot(n_written == nrow(ra) + 1)
+```
+
+### 4.10.4 RA: MAGMA gene analysis
+
+Runs MAGMA gene analysis with the RA panel and per-SNP N (`ncol=N`).
+
+- **Input:**
+  - `RA_GWAS/RA_GCST90480500_MAGMA_P_clean.txt`
+  - LD panel bfile and `RA_GWAS/LD_ref/RA.genes.annot`
+- **Output:**
+  - `RA_GWAS/results/RA_gene.genes.out` (gene-level Z and P)
+  - `RA_GWAS/results/RA_gene.genes.raw` (input to Sections 6-7)
+  - `RA_GWAS/results/RA_gene.log`
+
+```{bash ra-gene}
+MAGMA=/pvol-FCG/files/MAGMA/software/magma_v1.10/magma
+X=/pvol-FCG/files/MAGMA/RA_GWAS
+mkdir -p $X/results
+
+# Make sure no other MAGMA run for this study is active
+jobs; pgrep -af "magma.*RA_"
+
+nohup $MAGMA \
+  --bfile $X/LD_ref/1000G_RA_GRCh38_dedup_maf01 \
+  --pval $X/RA_GCST90480500_MAGMA_P_clean.txt ncol=N \
+  --gene-annot $X/LD_ref/RA.genes.annot \
+  --out $X/results/RA_gene \
+  > /dev/null 2>&1 &
+```
+
+## 4.11 Systemic lupus erythematosus (spleen)
+
+### 4.11.1 SLE: inspect metadata and format
+
+Read-only check of genome build, ancestry, sample sizes, column layout, total line count and field count per line. These values set the column numbers and `n_expected` used in the cleaning chunk.
+
+- **Input:**
+  - `SLE_GWAS/GCST90558100.tsv` and `-meta.yaml`
+- **Output:**
+  - None (printed)
+
+```{bash sle-inspect-1}
+cd /pvol-FCG/files/MAGMA/SLE_GWAS
+F=GCST90558100.tsv
+
+# Build, ancestry, sample sizes, column definitions
+grep -iE -A3 "genome_assembly|sample_ancestry|sample_size|case_count|control_count|is_harmonised" $F-meta.yaml
+grep -iA12 "author_notes" $F-meta.yaml | head -n 25
+
+# Column names and first rows
+head -n 1 $F | tr '\t' '\n' | nl
+head -n 4 $F | column -t
+
+# Total lines (header included) and field-count check
+wc -l $F
+awk -F'\t' '{print NF}' $F | sort | uniq -c
+
+# Windows line endings?
+head -n 2 $F | cat -A | cut -c1-150
+```
+
+### 4.11.2 SLE: clean the summary statistics
+
+Maps every variant to an rsID by chr:pos + unordered allele pair (EUR GRCh37 reference); ambiguous positions are dropped. Duplicated rsIDs: identical records keep one copy; conflicting P (or N) drop all copies, because the correct value cannot be identified. The row count read is checked against the raw file, and the written file against the retained rows.
+
+- **Input:**
+  - `SLE_GWAS/GCST90558100.tsv` (GRCh37, no rsIDs; chr, bp, alleles, `p_value`)
+  - `ref_GRCh37/EUR/g1000_eur.bim`
+- **Output:**
+  - `SLE_GWAS/SLE_GCST90558100_MAGMA_P_clean.txt` (`SNP`, `P`)
+
+```{r sle-clean}
+rm(list = ls())
+library(data.table)
+
+sle_dir <- "/pvol-FCG/files/MAGMA/SLE_GWAS"
+f_in    <- file.path(sle_dir, "GCST90558100.tsv")
+n_expected <- 7216589
+
+# ---- 1. Read chr (1), bp (2), effect allele (3), other allele (4), p_value (8); file is uncompressed ----
+sle <- fread(f_in, select = c(1, 2, 3, 4, 8), na.strings = c("NA", ""), quote = "",
+             colClasses = list(character = c(1, 3, 4), integer = 2, numeric = 8))
+setnames(sle, c("CHR", "BP", "A1", "A2", "P"))
+n_raw <- nrow(sle)
+stopifnot(n_raw == n_expected)
+table(sle$CHR, useNA = "ifany")   # chromosome coding in the GWAS
+
+# Valid p-values first
+sle <- sle[!is.na(P) & P > 0 & P <= 1]
+n_valid_p <- nrow(sle)
+
+# ---- 2. GRCh37 lookup table from the 1000G EUR reference ----
+ref_file <- list.files("/pvol-FCG/files/MAGMA/ref_GRCh37", pattern = "^g1000_eur\\.bim$",
+                       recursive = TRUE, full.names = TRUE)
+print(ref_file)
+stopifnot(length(ref_file) == 1)
+
+norm_chr <- function(x) {
+  x <- toupper(sub("^chr", "", as.character(x), ignore.case = TRUE))
+  x[x == "X"] <- "23"
+  x
+}
+# Unordered allele pair, e.g. "A_G" for both A/G and G/A
+allele_key <- function(a, b) ifelse(a < b, paste(a, b, sep = "_"), paste(b, a, sep = "_"))
+
+ref <- fread(ref_file, header = FALSE, select = c(1, 2, 4, 5, 6),
+             col.names = c("CHR", "SNP", "BP", "R1", "R2"),
+             colClasses = list(character = c(1, 2, 5, 6), integer = 4))
+ref <- ref[grepl("^rs[0-9]+$", SNP)]
+ref[, `:=`(CHR = norm_chr(CHR), AK = allele_key(toupper(R1), toupper(R2)))]
+ref <- unique(ref[, .(CHR, BP, AK, SNP)])
+
+# Positions + alleles mapping to more than one rsID are ambiguous -> dropped
+ref <- ref[, if (.N == 1) .SD, by = .(CHR, BP, AK)]
+
+# ---- 3. Map every GWAS variant to an rsID by chr:pos:alleles ----
+sle[, `:=`(CHR = norm_chr(CHR), AK = allele_key(toupper(A1), toupper(A2)))]
+mapped <- merge(sle, ref, by = c("CHR", "BP", "AK"))   # inner join: unmapped rows are dropped
+cat("Mapped:", nrow(mapped), "of", n_valid_p,
+    sprintf("(%.1f%%)", 100 * nrow(mapped) / n_valid_p), "\n")
+mapped[, .N, by = CHR][order(as.integer(CHR))]   # mapped variants per chromosome
+
+sle <- mapped[, .(SNP, P)]
+
+# ---- 4. Duplicated rsIDs: identical P -> keep one; conflicting P -> drop all copies ----
+conflict <- sle[, .(n = .N, n_p = uniqueN(P)), by = SNP][n > 1 & n_p > 1, SNP]
+sle <- unique(sle[!SNP %in% conflict], by = "SNP")
+
+cat("Raw:", n_raw, "| valid P:", n_valid_p, "| mapped:", nrow(mapped),
+    "| conflicting duplicates removed:", length(conflict),
+    "| final:", nrow(sle), "\n")
+
+out_file <- file.path(sle_dir, "SLE_GCST90558100_MAGMA_P_clean.txt")
+fwrite(sle, out_file, sep = "\t")
+
+# Verify the written file matches the filtered table (header + rows)
+n_written <- as.integer(system(sprintf("wc -l < %s", out_file), intern = TRUE))
+stopifnot(n_written == nrow(sle) + 1)
+```
+
+### 4.11.3 SLE: match rate against EUR_v2
+
+Per-chromosome share of EUR_v2 panel SNPs present in the cleaned GWAS (EUR-only GWAS, so no panel is built).
+
+- **Input:**
+  - `SLE_GWAS/SLE_GCST90558100_MAGMA_P_clean.txt`
+  - `ref_GRCh38/EUR_v2/LD_ref/1000G_EUR_GRCh38_dedup_maf01.bim`
+- **Output:**
+  - None (printed)
+
+```{bash sle-matchrate}
+MAGMA=/pvol-FCG/files/MAGMA/software/magma_v1.10/magma
+X=/pvol-FCG/files/MAGMA/SLE_GWAS
+E=/pvol-FCG/files/MAGMA/ref_GRCh38/EUR_v2/LD_ref
+
+# Per-chromosome match rate against EUR_v2
+awk 'NR == FNR {if (FNR > 1) s[$1]; next} {t[$1]++; if ($2 in s) m[$1]++}
+     END {for (k in t) printf "%s\t%d\t%d\t%.1f%%\n", k, t[k], m[k], 100*m[k]/t[k]}' \
+  $X/SLE_GCST90558100_MAGMA_P_clean.txt $E/1000G_EUR_GRCh38_dedup_maf01.bim | sort -V
+```
+
+### 4.11.4 SLE: MAGMA gene analysis
+
+Runs MAGMA gene analysis with the EUR_v2 panel and constant N = 654,677.
+
+- **Input:**
+  - `SLE_GWAS/SLE_GCST90558100_MAGMA_P_clean.txt`
+  - LD panel bfile and `ref_GRCh38/EUR_v2/LD_ref/EUR.genes.annot`
+- **Output:**
+  - `SLE_GWAS/results/SLE_gene.genes.out` (gene-level Z and P)
+  - `SLE_GWAS/results/SLE_gene.genes.raw` (input to Sections 6-7)
+  - `SLE_GWAS/results/SLE_gene.log`
+
+```{bash sle-gene}
+MAGMA=/pvol-FCG/files/MAGMA/software/magma_v1.10/magma
+X=/pvol-FCG/files/MAGMA/SLE_GWAS
+E=/pvol-FCG/files/MAGMA/ref_GRCh38/EUR_v2/LD_ref
+
+# Gene analysis (run once the match rate looks fine)
+mkdir -p $X/results
+jobs; pgrep -af "magma.*SLE"
+nohup $MAGMA \
+  --bfile $E/1000G_EUR_GRCh38_dedup_maf01 \
+  --pval $X/SLE_GCST90558100_MAGMA_P_clean.txt N=654677 \
+  --gene-annot $E/EUR.genes.annot \
+  --out $X/results/SLE_gene \
+  > /dev/null 2>&1 &
+```
+
+## 4.12 Chronic kidney disease (kidney)
+
+### 4.12.1 CKD: inspect metadata and format
+
+Read-only check of genome build, ancestry, sample sizes, column layout, total line count and field count per line. These values set the column numbers and `n_expected` used in the cleaning chunk.
+
+- **Input:**
+  - `CKD_GWAS/files.txt.gz` (space-delimited)
+- **Output:**
+  - None (printed)
+- **Note:** Also checks the genome build with rs7903146.
+
+```{bash ckd-inspect-1}
+cd /pvol-FCG/files/MAGMA/CKD_GWAS
+F=files.txt.gz
+ls -lh $F
+file $F
+zcat $F | head -n 1 | tr '\t ' '\n\n' | grep -v '^$' | cat -n
+zcat $F | head -n 3
+zcat $F | wc -l
+zcat $F | awk '{print NF}' | sort | uniq -c
+zcat $F | grep -wE "rs7903146|114758349|112998590" | head -n 3
+```
+
+### 4.12.2 CKD: clean the summary statistics
+
+Keeps rsID, P and per-SNP N. Duplicated rsIDs: identical records keep one copy; conflicting P (or N) drop all copies, because the correct value cannot be identified. The row count read is checked against the raw file, and the written file against the retained rows.
+
+- **Input:**
+  - `CKD_GWAS/files.txt.gz` (`RSID` col 3, `P` col 9, `n_total_sum` col 10)
+- **Output:**
+  - `CKD_GWAS/CKD_GCST008065_MAGMA_P_clean.txt` (`SNP`, `P`, `N`)
+
+```{r ckd-clean}
+rm(list = ls())
+library(data.table)
+
+ckd_dir <- "/pvol-FCG/files/MAGMA/CKD_GWAS"
+gz_file <- file.path(ckd_dir, "files.txt.gz")
+n_expected <- 9162323
+
+# Confirm temporary files go to the large disk
+stopifnot(startsWith(tempdir(), "/pvol-FCG/files/MAGMA/R_tmp"))
+
+# Space-delimited file: extract RSID (col 3), P-value (col 9) and n_total_sum (col 10)
+cmd <- sprintf("zcat %s | awk 'BEGIN {OFS = \"\\t\"} {print $3, $9, $10}'", gz_file)
+ckd <- fread(cmd = cmd, sep = "\t", na.strings = c("NA", ""), quote = "")
+setnames(ckd, c("SNP", "P", "N"))
+n_raw <- nrow(ckd)
+stopifnot(n_raw == n_expected)
+str(ckd)   # P and N should be numeric/integer
+
+# Share of valid rsIDs before filtering
+ckd[, table(grepl("^rs[0-9]+$", SNP))]
+
+# Valid rsIDs, valid p-values and a positive sample size
+ckd <- ckd[grepl("^rs[0-9]+$", SNP) & !is.na(P) & P > 0 & P <= 1 & !is.na(N) & N > 0]
+n_valid <- nrow(ckd)
+
+# Duplicated rsIDs: identical records -> keep one; conflicting P or N -> drop all copies
+conflict <- ckd[, .(n = .N, n_rec = uniqueN(.SD)), by = SNP, .SDcols = c("P", "N")][n > 1 & n_rec > 1, SNP]
+ckd <- unique(ckd[!SNP %in% conflict], by = "SNP")
+
+cat("Raw:", n_raw, "| valid:", n_valid,
+    "| conflicting duplicates removed:", length(conflict),
+    "| final:", nrow(ckd), "\n")
+summary(ckd$N)
+
+out_file <- file.path(ckd_dir, "CKD_GCST008065_MAGMA_P_clean.txt")
+fwrite(ckd, out_file, sep = "\t")
+
+# Verify the written file matches the filtered table (header + rows)
+n_written <- as.integer(system(sprintf("wc -l < %s", out_file), intern = TRUE))
+stopifnot(n_written == nrow(ckd) + 1)
+```
+
+### 4.12.3 CKD: MAGMA gene analysis
+
+Runs MAGMA gene analysis with the EUR_v2 panel and per-SNP N (`ncol=N`).
+
+- **Input:**
+  - `CKD_GWAS/CKD_GCST008065_MAGMA_P_clean.txt`
+  - LD panel bfile and `ref_GRCh38/EUR_v2/LD_ref/EUR.genes.annot`
+- **Output:**
+  - `CKD_GWAS/results/CKD_gene.genes.out` (gene-level Z and P)
+  - `CKD_GWAS/results/CKD_gene.genes.raw` (input to Sections 6-7)
+  - `CKD_GWAS/results/CKD_gene.log`
+
+```{bash ckd-gene}
+MAGMA=/pvol-FCG/files/MAGMA/software/magma_v1.10/magma
+X=/pvol-FCG/files/MAGMA/CKD_GWAS
+E=/pvol-FCG/files/MAGMA/ref_GRCh38/EUR_v2/LD_ref
+
+# Gene analysis (run once the match rate looks fine); per-SNP N -> ncol=N
+mkdir -p $X/results
+jobs; pgrep -af "magma.*CKD"
+nohup $MAGMA \
+  --bfile $E/1000G_EUR_GRCh38_dedup_maf01 \
+  --pval $X/CKD_GCST008065_MAGMA_P_clean.txt ncol=N \
+  --gene-annot $E/EUR.genes.annot \
+  --out $X/results/CKD_gene \
+  > /dev/null 2>&1 &
+```
+
+## 4.13 Diabetic kidney disease (kidney)
+
+### 4.13.1 DKD: clean the summary statistics
+
+Keeps rsIDs from the file (the file mixes rsIDs and indel IDs) and maps the rest by chr:pos + allele pair. Prints ID formats and the N range, which decided the panel (EUR_v2). Duplicated rsIDs: identical records keep one copy; conflicting P (or N) drop all copies, because the correct value cannot be identified. The row count read is checked against the raw file, and the written file against the retained rows.
+
+- **Input:**
+  - `DKD_GWAS/files.text.gz` (whitespace-delimited; chr, bp, snp, a1, a2, p.metal, n)
+  - `ref_GRCh37/{EUR,EAS,SAS}/g1000_*.bim` (rows without an rsID)
+- **Output:**
+  - `DKD_GWAS/DKD_GCST005881_MAGMA_P_clean.txt` (`SNP`, `P`, `N`)
+- **Note:** No separate metadata chunk was recorded for DKD; the format checks are inside this chunk.
+
+```{r dkd-clean}
+rm(list = ls())
+library(data.table)
+
+dkd_dir <- "/pvol-FCG/files/MAGMA/DKD_GWAS"
+gz_file <- file.path(dkd_dir, "files.text.gz")
+n_expected <- 9364701
+
+# Confirm temporary files go to the large disk
+stopifnot(startsWith(tempdir(), "/pvol-FCG/files/MAGMA/R_tmp"))
+
+# ---- 1. Read chr (1), bp (2), snp (3), a1 (4), a2 (5), p.metal (9), n (10); whitespace-delimited ----
+cmd <- sprintf("zcat %s | awk 'BEGIN {OFS = \"\\t\"} {print $1, $2, $3, $4, $5, $9, $10}'", gz_file)
+dkd <- fread(cmd = cmd, sep = "\t", na.strings = c("NA", ""), quote = "",
+             colClasses = c("character", "integer", "character", "character", "character", "numeric", "numeric"))
+setnames(dkd, c("CHR", "BP", "ID", "A1", "A2", "P", "N"))
+n_raw <- nrow(dkd)
+stopifnot(n_raw == n_expected)
+str(dkd)
+
+# ID formats and sample-size range (decides the LD panel)
+dkd[, fmt := fifelse(grepl("^rs[0-9]+$", ID), "rsID", fifelse(grepl(":[ID]$", ID), "indel", "other"))]
+print(dkd[, .N, by = fmt])
+print(head(dkd[fmt == "other", ID], 5))
+print(summary(dkd$N))
+table(dkd$CHR, useNA = "ifany")
+
+# Valid p-values and a positive sample size
+dkd <- dkd[!is.na(P) & P > 0 & P <= 1 & !is.na(N) & N > 0]
+n_valid <- nrow(dkd)
+
+# ---- 2. GRCh37 lookup for rows without an rsID (EUR + EAS + SAS references) ----
+ref_files <- list.files("/pvol-FCG/files/MAGMA/ref_GRCh37", pattern = "^g1000_(eur|eas|sas)\\.bim$",
+                        recursive = TRUE, full.names = TRUE)
+print(ref_files)
+stopifnot(length(ref_files) >= 1)
+
+norm_chr <- function(x) {
+  x <- toupper(sub("^chr", "", as.character(x), ignore.case = TRUE))
+  x[x == "X"] <- "23"
+  x
+}
+# Unordered allele pair, e.g. "A_G" for both A/G and G/A
+allele_key <- function(a, b) ifelse(a < b, paste(a, b, sep = "_"), paste(b, a, sep = "_"))
+
+ref <- rbindlist(lapply(ref_files, fread, header = FALSE, select = c(1, 2, 4, 5, 6),
+                        col.names = c("CHR", "SNP", "BP", "R1", "R2"),
+                        colClasses = list(character = c(1, 2, 5, 6), integer = 4)))
+ref <- ref[grepl("^rs[0-9]+$", SNP)]
+ref[, `:=`(CHR = norm_chr(CHR), AK = allele_key(toupper(R1), toupper(R2)))]
+ref <- unique(ref[, .(CHR, BP, AK, SNP)])
+# Positions + alleles mapping to more than one rsID are ambiguous -> dropped
+ref <- ref[, if (.N == 1) .SD, by = .(CHR, BP, AK)]
+
+# ---- 3. Keep rsIDs from the file; map the rest by chr:pos:alleles ----
+has_rs <- dkd$fmt == "rsID"
+to_map <- dkd[!has_rs]
+to_map[, `:=`(CHR = norm_chr(CHR), AK = allele_key(toupper(A1), toupper(A2)))]
+mapped <- merge(to_map, ref, by = c("CHR", "BP", "AK"))   # unmapped rows are dropped
+
+dkd <- rbind(dkd[has_rs, .(SNP = ID, P, N)], mapped[, .(SNP, P, N)])
+
+# ---- 4. Duplicated rsIDs: identical records -> keep one; conflicting P or N -> drop all copies ----
+conflict <- dkd[, .(n = .N, n_rec = uniqueN(.SD)), by = SNP, .SDcols = c("P", "N")][n > 1 & n_rec > 1, SNP]
+dkd <- unique(dkd[!SNP %in% conflict], by = "SNP")
+
+cat("Raw:", n_raw, "| valid P and N:", n_valid,
+    "| rsID in file:", sum(has_rs),
+    "| mapped by chr:pos:alleles:", nrow(mapped), "of", nrow(to_map),
+    "| conflicting duplicates removed:", length(conflict),
+    "| final:", nrow(dkd), "\n")
+
+out_file <- file.path(dkd_dir, "DKD_GCST005881_MAGMA_P_clean.txt")
+fwrite(dkd, out_file, sep = "\t")
+
+# Verify the written file matches the filtered table (header + rows)
+n_written <- as.integer(system(sprintf("wc -l < %s", out_file), intern = TRUE))
+stopifnot(n_written == nrow(dkd) + 1)
+```
+
+### 4.13.2 DKD: MAGMA gene analysis
+
+Runs MAGMA gene analysis with the EUR_v2 panel and per-SNP N (`ncol=N`).
+
+- **Input:**
+  - `DKD_GWAS/DKD_GCST005881_MAGMA_P_clean.txt`
+  - LD panel bfile and `ref_GRCh38/EUR_v2/LD_ref/EUR.genes.annot`
+- **Output:**
+  - `DKD_GWAS/results/DKD_gene.genes.out` (gene-level Z and P)
+  - `DKD_GWAS/results/DKD_gene.genes.raw` (input to Sections 6-7)
+  - `DKD_GWAS/results/DKD_gene.log`
+
+```{bash dkd-gene}
+MAGMA=/pvol-FCG/files/MAGMA/software/magma_v1.10/magma
+X=/pvol-FCG/files/MAGMA/DKD_GWAS
+E=/pvol-FCG/files/MAGMA/ref_GRCh38/EUR_v2/LD_ref
+
+# Gene analysis (run once the match rate looks fine); per-SNP N -> ncol=N
+mkdir -p $X/results
+jobs; pgrep -af "magma.*DKD"
+nohup $MAGMA \
+  --bfile $E/1000G_EUR_GRCh38_dedup_maf01 \
+  --pval $X/DKD_GCST005881_MAGMA_P_clean.txt ncol=N \
+  --gene-annot $E/EUR.genes.annot \
+  --out $X/results/DKD_gene \
+  > /dev/null 2>&1 &
+```
+
+## 4.14 Myasthenia gravis (muscle)
+
+### 4.14.1 MG: inspect metadata and format
+
+Read-only check of genome build, ancestry, sample sizes, column layout, total line count and field count per line. These values set the column numbers and `n_expected` used in the cleaning chunk.
+
+- **Input:**
+  - `MyastheniaGravis_GWAS/GCST90432156.tsv` and `-meta.yaml`
+- **Output:**
+  - None (printed)
+
+```{bash mg-inspect-1}
+cd /pvol-FCG/files/MAGMA/MyastheniaGravis_GWAS
+F=GCST90432156.tsv
+
+# Build, ancestry, case/control counts
+cat $F-meta.yaml
+
+# Header and first rows
+head -n 3 $F
+
+# Total lines (n_expected = this - 1) and field count per line
+wc -l $F
+awk -F'\t' '{print NF}' $F | sort | uniq -c
+```
+
+### 4.14.2 MG: clean the summary statistics
+
+Maps every variant to an rsID by chr:pos + unordered allele pair (EUR GRCh37 reference). Duplicated rsIDs: identical records keep one copy; conflicting P (or N) drop all copies, because the correct value cannot be identified. The row count read is checked against the raw file, and the written file against the retained rows.
+
+- **Input:**
+  - `MyastheniaGravis_GWAS/GCST90432156.tsv` (GRCh37, no rsIDs)
+  - `ref_GRCh37/EUR/g1000_eur.bim`
+- **Output:**
+  - `MyastheniaGravis_GWAS/MG_GCST90432156_MAGMA_P_clean.txt` (`SNP`, `P`)
+
+```{r mg-clean}
+rm(list = ls())
+library(data.table)
+
+mg_dir <- "/pvol-FCG/files/MAGMA/MyastheniaGravis_GWAS"
+f_in   <- file.path(mg_dir, "GCST90432156.tsv")
+n_expected <- 7142383
+
+# ---- 1. Read chr (1), bp (2), effect allele (3), other allele (4), p_value (8); file is uncompressed ----
+mg <- fread(f_in, select = c(1, 2, 3, 4, 8), na.strings = c("NA", ""), quote = "",
+            colClasses = list(character = c(1, 3, 4), integer = 2, numeric = 8))
+setnames(mg, c("CHR", "BP", "A1", "A2", "P"))
+n_raw <- nrow(mg)
+stopifnot(n_raw == n_expected)
+table(mg$CHR, useNA = "ifany")   # chromosome coding in the GWAS
+
+# Valid p-values first
+mg <- mg[!is.na(P) & P > 0 & P <= 1]
+n_valid_p <- nrow(mg)
+
+# ---- 2. GRCh37 lookup table from the 1000G EUR reference ----
+ref_file <- list.files("/pvol-FCG/files/MAGMA/ref_GRCh37", pattern = "^g1000_eur\\.bim$",
+                       recursive = TRUE, full.names = TRUE)
+print(ref_file)
+stopifnot(length(ref_file) == 1)
+
+norm_chr <- function(x) {
+  x <- toupper(sub("^chr", "", as.character(x), ignore.case = TRUE))
+  x[x == "X"] <- "23"
+  x
+}
+# Unordered allele pair, e.g. "A_G" for both A/G and G/A
+allele_key <- function(a, b) ifelse(a < b, paste(a, b, sep = "_"), paste(b, a, sep = "_"))
+
+ref <- fread(ref_file, header = FALSE, select = c(1, 2, 4, 5, 6),
+             col.names = c("CHR", "SNP", "BP", "R1", "R2"),
+             colClasses = list(character = c(1, 2, 5, 6), integer = 4))
+ref <- ref[grepl("^rs[0-9]+$", SNP)]
+ref[, `:=`(CHR = norm_chr(CHR), AK = allele_key(toupper(R1), toupper(R2)))]
+ref <- unique(ref[, .(CHR, BP, AK, SNP)])
+
+# Positions + alleles mapping to more than one rsID are ambiguous -> dropped
+ref <- ref[, if (.N == 1) .SD, by = .(CHR, BP, AK)]
+
+# ---- 3. Map every GWAS variant to an rsID by chr:pos:alleles ----
+mg[, `:=`(CHR = norm_chr(CHR), AK = allele_key(toupper(A1), toupper(A2)))]
+mapped <- merge(mg, ref, by = c("CHR", "BP", "AK"))   # inner join: unmapped rows are dropped
+cat("Mapped:", nrow(mapped), "of", n_valid_p,
+    sprintf("(%.1f%%)", 100 * nrow(mapped) / n_valid_p), "\n")
+mapped[, .N, by = CHR][order(as.integer(CHR))]   # mapped variants per chromosome
+
+mg <- mapped[, .(SNP, P)]
+
+# ---- 4. Duplicated rsIDs: identical P -> keep one; conflicting P -> drop all copies ----
+conflict <- mg[, .(n = .N, n_p = uniqueN(P)), by = SNP][n > 1 & n_p > 1, SNP]
+mg <- unique(mg[!SNP %in% conflict], by = "SNP")
+
+cat("Raw:", n_raw, "| valid P:", n_valid_p, "| mapped:", nrow(mapped),
+    "| conflicting duplicates removed:", length(conflict),
+    "| final:", nrow(mg), "\n")
+
+out_file <- file.path(mg_dir, "MG_GCST90432156_MAGMA_P_clean.txt")
+fwrite(mg, out_file, sep = "\t")
+
+# Verify the written file matches the filtered table (header + rows)
+n_written <- as.integer(system(sprintf("wc -l < %s", out_file), intern = TRUE))
+stopifnot(n_written == nrow(mg) + 1)
+```
+
+### 4.14.3 MG: MAGMA gene analysis
+
+Runs MAGMA gene analysis with the EUR_v2 panel and constant N = 437,736.
+
+- **Input:**
+  - `MyastheniaGravis_GWAS/MG_GCST90432156_MAGMA_P_clean.txt`
+  - LD panel bfile and `ref_GRCh38/EUR_v2/LD_ref/EUR.genes.annot`
+- **Output:**
+  - `MyastheniaGravis_GWAS/results/MG_gene.genes.out` (gene-level Z and P)
+  - `MyastheniaGravis_GWAS/results/MG_gene.genes.raw` (input to Sections 6-7)
+  - `MyastheniaGravis_GWAS/results/MG_gene.log`
+
+```{bash mg-gene}
+MAGMA=/pvol-FCG/files/MAGMA/software/magma_v1.10/magma
+X=/pvol-FCG/files/MAGMA/MyastheniaGravis_GWAS
+E=/pvol-FCG/files/MAGMA/ref_GRCh38/EUR_v2/LD_ref
+
+# Gene analysis (run once the match rate looks fine)
+mkdir -p $X/results
+jobs; pgrep -af "magma.*MG_"
+nohup $MAGMA \
+  --bfile $E/1000G_EUR_GRCh38_dedup_maf01 \
+  --pval $X/MG_GCST90432156_MAGMA_P_clean.txt N=437736 \
+  --gene-annot $E/EUR.genes.annot \
+  --out $X/results/MG_gene \
+  > /dev/null 2>&1 &
+```
+
+# 5. FCG_v2 gene sets
+
+## 5.1 Build the SB, SCE and GHE gene sets
+
+For each of the six tissues with rat data, maps SB, SCE and GHE rat genes to human orthologs, then to Entrez IDs: official symbol first, then alias, with ambiguous aliases dropped. Writes one MAGMA set file per tissue (three rows: SB, SCE, GHE) and the mapping counts. `subset_tab` checks the two-tier definition (SCE and GHE within SB at the rat level).
+
+- **Input:**
+  - `sex_effect_by_tissue`, `GHE_SCE_rats_degs` (1.1)
+  - `ortho_rat_human_v3.RDS`
+  - `gene_annotation_GRCh38/NCBI_GRCh38.p14_gene_clean.loc`
+- **Output:**
+  - `gene_sets/FCG_v2/{SN,PFC,LUNG,SPLEEN,KIDNEY,MUSCLE}_sets_MAGMA.txt`
+  - `gene_sets/FCG_v2/FCG_v2_set_mapping_counts.csv` (rat -> human -> Entrez counts per set)
+  - `gene_sets/FCG_v2/FCG_v2_set_mapping_detail.csv` (rat gene, human gene, Entrez ID per set)
+- **Note:** `LIVER_sets_MAGMA.txt` is not created here but is required by 6.1.
+
+```{r build-fcg-sets}
+library(data.table)
+library(AnnotationDbi)
+library(org.Hs.eg.db)
+
+# ---- Inputs ----
+ortho_map <- as.data.table(readRDS("/pvol-FCG/files/MAGMA/ortho_rat_human_v3.RDS"))
+colnames(ortho_map)[3:4] <- c('rat_gene', 'human_gene')
+stopifnot(all(c("rat_gene", "human_gene") %in% names(ortho_map)))
+gene_loc <- fread("/pvol-FCG/files/MAGMA/gene_annotation_GRCh38/NCBI_GRCh38.p14_gene_clean.loc",
+                  header = FALSE, select = 1, col.names = "ENTREZID", colClasses = "character")
+
+out_dir <- "/pvol-FCG/files/MAGMA/gene_sets/FCG_v2"
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+# Tissue names in the R objects -> short codes used in MAGMA set names
+tissue_code <- c("kidney" = "KIDNEY", "muscle" = "MUSCLE", "lung" = "LUNG",
+                 "substantia nigra" = "SN", "PFC" = "PFC", "spleen" = "SPLEEN")
+stopifnot(setequal(names(sex_effect_by_tissue), names(tissue_code)),
+          setequal(names(GHE_SCE_rats_degs), names(tissue_code)))
+
+# ---- Human symbol -> Entrez: official SYMBOL first, then unambiguous ALIAS ----
+symbol_to_entrez <- function(symbols) {
+  symbols <- unique(symbols)
+  by_sym <- suppressMessages(AnnotationDbi::select(org.Hs.eg.db, keys = symbols,
+                                                   keytype = "SYMBOL", columns = "ENTREZID"))
+  by_sym <- as.data.table(by_sym)[!is.na(ENTREZID)]
+  setnames(by_sym, "SYMBOL", "human_gene"); by_sym[, source := "SYMBOL"]
+
+  left <- setdiff(symbols, by_sym$human_gene)
+  by_alias <- data.table(human_gene = character(), ENTREZID = character(), source = character())
+  if (length(left) > 0) {
+    a <- suppressMessages(tryCatch(AnnotationDbi::select(org.Hs.eg.db, keys = left,
+                                                         keytype = "ALIAS", columns = "ENTREZID"),
+                                   error = function(e) NULL))
+    if (!is.null(a)) {
+      a <- as.data.table(a)[!is.na(ENTREZID)]
+      a <- a[, if (uniqueN(ENTREZID) == 1) .SD[1], by = ALIAS]   # drop ambiguous aliases
+      setnames(a, "ALIAS", "human_gene"); a[, source := "ALIAS"]
+      by_alias <- a
+    }
+  }
+  rbind(by_sym, by_alias, use.names = TRUE)
+}
+
+# ---- Rat genes -> human orthologs -> Entrez; returns mapping table and counts ----
+map_rat_set <- function(rat_genes, set_name) {
+  rat_genes <- unique(rat_genes)
+  orth <- unique(ortho_map[rat_gene %in% rat_genes, .(rat_gene, human_gene)])
+  orth <- orth[!is.na(human_gene) & human_gene != ""]
+  ent  <- symbol_to_entrez(orth$human_gene)
+  mapping <- merge(orth, ent, by = "human_gene", all.x = TRUE)
+  mapping[, set := set_name]
+
+  ids <- unique(na.omit(mapping$ENTREZID))
+  multi <- mapping[!is.na(ENTREZID), .(n = uniqueN(ENTREZID)), by = human_gene][n > 1, human_gene]
+
+  list(mapping = mapping, entrez = ids,
+       counts = data.table(set = set_name,
+                           n_rat = length(rat_genes),
+                           n_rat_with_ortho = uniqueN(orth$rat_gene),
+                           n_human = uniqueN(orth$human_gene),
+                           n_human_entrez = uniqueN(mapping[!is.na(ENTREZID), human_gene]),
+                           n_entrez_ids = length(ids),
+                           n_in_gene_loc = sum(ids %in% gene_loc$ENTREZID),
+                           n_symbol_multi_entrez = length(multi)))
+}
+
+# ---- Build SB / SCE / GHE sets for every tissue ----
+all_counts  <- list(); all_mapping <- list(); subset_check <- list()
+
+for (tis in names(tissue_code)) {
+  code <- tissue_code[[tis]]
+  rat  <- list(SB  = sex_effect_by_tissue[[tis]]$sb_genes,
+               SCE = GHE_SCE_rats_degs[[tis]]$SCE_DEGs,
+               GHE = GHE_SCE_rats_degs[[tis]]$GHE_DEGs)
+  stopifnot(all(lengths(rat) > 0))
+
+  # Two-tier definition: SCE and GHE should be subsets of SB (rat level)
+  subset_check[[code]] <- data.table(tissue = code,
+                                     SCE_not_in_SB = sum(!rat$SCE %in% rat$SB),
+                                     GHE_not_in_SB = sum(!rat$GHE %in% rat$SB))
+
+  lines <- character()
+  for (cls in names(rat)) {
+    set_name <- paste0(code, "_", cls)
+    res <- map_rat_set(rat[[cls]], set_name)
+    all_counts[[set_name]]  <- res$counts
+    all_mapping[[set_name]] <- res$mapping
+    lines <- c(lines, paste(c(set_name, res$entrez), collapse = "\t"))
+  }
+  # One MAGMA set-annotation file per tissue (three rows: SB, SCE, GHE)
+  writeLines(lines, file.path(out_dir, paste0(code, "_sets_MAGMA.txt")))
+}
+
+counts_tab <- rbindlist(all_counts)
+subset_tab <- rbindlist(subset_check)
+fwrite(counts_tab, file.path(out_dir, "FCG_v2_set_mapping_counts.csv"))
+fwrite(rbindlist(all_mapping), file.path(out_dir, "FCG_v2_set_mapping_detail.csv"))
+
+print(subset_tab)
+print(counts_tab)
+list.files(out_dir)
+```
+
+# 6. Unconditional gene-set analysis
+
+MAGMA competitive gene-set analysis regresses the gene-level Z on gene-set membership, adjusting for gene size, gene density, inverse mean minor allele count and their logarithms, and allowing correlated residuals between nearby genes. It tests one-sided whether genes in the set are more associated than other genes (beta > 0).
+
+## 6.1 Run 21 gene sets x 14 GWAS
+
+Combines the seven tissue set files into one file (21 sets) and writes the study table `FCG_v2_runs.tsv` (study, tissue code, gene-results prefix), which every later chunk reads. Then runs MAGMA gene-set analysis of all 21 sets for each GWAS. MAGMA fits a separate regression for each set, so one combined file gives the same results as separate runs.
+
+- **Input:**
+  - `gene_sets/FCG_v2/{SN,PFC,LUNG,LIVER,SPLEEN,KIDNEY,MUSCLE}_sets_MAGMA.txt`
+  - `<Study>/results/<prefix>_gene.genes.raw` (14)
+- **Output:**
+  - `gene_sets/FCG_v2/ALL_sets_MAGMA.txt`
+  - `gene_sets/FCG_v2/FCG_v2_runs.tsv`
+  - `<Study>/results/<prefix>_gene.ALL_FCGv2.gsa.out` and `.log` (14)
+- **Note:** `rm -f $BASE/*/results/*.ALL_FCGv2.*` deletes all earlier results every time the chunk runs.
+
+```{bash run-gene-set-all}
+MAGMA=/pvol-FCG/files/MAGMA/software/magma_v1.10/magma
+BASE=/pvol-FCG/files/MAGMA
+SETDIR=$BASE/gene_sets/FCG_v2
+
+# Prerequisite: the LIVER set file must exist (generated by the R set-building code)
+[[ -s $SETDIR/LIVER_sets_MAGMA.txt ]] || { echo "Missing LIVER_sets_MAGMA.txt: build the liver sets first"; }
+
+# Combine the seven tissue set files (21 sets) into one set-annotation file
+cat $SETDIR/{SN,PFC,LUNG,LIVER,SPLEEN,KIDNEY,MUSCLE}_sets_MAGMA.txt > $SETDIR/ALL_sets_MAGMA.txt
+cut -f1 $SETDIR/ALL_sets_MAGMA.txt          # expect 21 set names
+wc -l < $SETDIR/ALL_sets_MAGMA.txt          # expect 21
+
+# Study, tissue code and gene-level results prefix (relative to BASE)
+cat > $SETDIR/FCG_v2_runs.tsv << 'EOF'
+study	tissue	gene_prefix
+PD	SN	PD_GWAS/results/PDmix_FE_gene
+LBD	SN	LBD_GWAS/results/LBD_gene
+BD_father	PFC	Bipolar_BioFather_GWAS/results/BDfather_gene
+BD_mother	PFC	Bipolar_BioMother_GWAS/results/BDmother_gene
+SCZ	PFC	Schizophrenia_GWAS/results/SCZ_gene
+Asthma	LUNG	Asthma_GWAS/results/Asthma_gene
+COPD	LUNG	COPD_GWAS/results/COPD_gene
+MASLD	LIVER	MASLD_GWAS/results/MASLD_gene
+Splenomegaly	SPLEEN	Splenomegaly_GWAS/results/Spleno_gene
+RA	SPLEEN	RA_GWAS/results/RA_gene
+SLE	SPLEEN	SLE_GWAS/results/SLE_gene
+CKD	KIDNEY	CKD_GWAS/results/CKD_gene
+DKD	KIDNEY	DKD_GWAS/results/DKD_gene
+MG	MUSCLE	MyastheniaGravis_GWAS/results/MG_gene
+EOF
+
+# Remove results from the earlier 18-set run so every study is re-run with all 21 sets
+rm -f $BASE/*/results/*.ALL_FCGv2.*
+
+# All 21 sets against every GWAS; MAGMA stdin redirected so it cannot consume the study list
+tail -n +2 $SETDIR/FCG_v2_runs.tsv | while IFS=$'\t' read -r STUDY TISSUE PREFIX; do
+  RAW=$BASE/$PREFIX.genes.raw
+  OUT=$BASE/$PREFIX.ALL_FCGv2                 # e.g. .../results/COPD_gene.ALL_FCGv2
+  if [[ ! -s $RAW ]]; then echo "SKIP $STUDY: no genes.raw"; continue; fi
+  if [[ -s $OUT.gsa.out ]]; then echo "DONE $STUDY (already run)"; continue; fi
+  $MAGMA --gene-results $RAW --set-annot $SETDIR/ALL_sets_MAGMA.txt --out $OUT \
+    < /dev/null > /dev/null 2>&1 \
+    && echo "OK   $STUDY" || echo "FAIL $STUDY: see $OUT.log"
+done
+
+# Expect 14 result files once LBD and MASLD gene analyses are done
+ls -1 $BASE/*/results/*.ALL_FCGv2.gsa.out | wc -l
+```
+
+## 6.2 Gene-set results table
+
+Reads all 14 `gsa.out` files, labels the tissue and class of each set, flags tissue-matched (primary) tests and applies Benjamini-Hochberg correction: `P_BH_primary` over the 42 tissue-matched tests, `P_BH_all` over all 294 tests (exploratory).
+
+- **Input:**
+  - `gene_sets/FCG_v2/FCG_v2_runs.tsv`
+  - `<Study>/results/<prefix>_gene.ALL_FCGv2.gsa.out` (14)
+  - `gene_sets/FCG_v2/FCG_v2_set_mapping_counts.csv`
+- **Output:**
+  - `gene_sets/FCG_v2/FCG_v2_MAGMA_gene_set_results_all.csv`
+  - `gene_sets/FCG_v2/FCG_v2_MAGMA_gene_set_results_all.xlsx` (sheets: all tests, tissue-matched)
+- **Note:** Includes LIVER/MASLD. If liver is dropped from the paper, recompute the corrections without it (39 primary tests, 234 in total) to match Section 7.
+
+```{r gene-set-results-table}
+library(data.table)
+
+base    <- "/pvol-FCG/files/MAGMA"
+set_dir <- file.path(base, "gene_sets/FCG_v2")
+runs    <- fread(file.path(set_dir, "FCG_v2_runs.tsv"))
+
+# Study code -> full disease name
+disease_names <- c(
+  PD = "Parkinson's disease", LBD = "Dementia with Lewy bodies",
+  BD_father = "Bipolar disorder (biological father)", BD_mother = "Bipolar disorder (biological mother)",
+  SCZ = "Schizophrenia", Asthma = "Asthma", COPD = "Chronic obstructive pulmonary disease",
+  MASLD = "Metabolic dysfunction-associated steatotic liver disease",
+  Splenomegaly = "Splenomegaly", RA = "Rheumatoid arthritis", SLE = "Systemic lupus erythematosus",
+  CKD = "Chronic kidney disease", DKD = "Diabetic kidney disease in diabetes", MG = "Myasthenia gravis"
+)
+tissue_order <- c("SN", "PFC", "LUNG", "LIVER", "SPLEEN", "KIDNEY", "MUSCLE")
+class_order  <- c("SB", "SCE", "GHE")
+
+# ---- Read every gsa.out (all 21 sets per GWAS) ----
+read_gsa <- function(study, tissue, gene_prefix) {
+  f <- file.path(base, paste0(gene_prefix, ".ALL_FCGv2.gsa.out"))
+  if (!file.exists(f)) { message("Missing: ", study); return(NULL) }
+  x <- fread(cmd = sprintf("grep -v '^#' %s", f))
+  x[, `:=`(study = study, gwas_tissue = tissue)]
+  x
+}
+res <- rbindlist(Map(read_gsa, runs$study, runs$tissue, runs$gene_prefix), fill = TRUE)
+setnames(res, "VARIABLE", "gene_set")
+
+# Completeness check: every GWAS should have all 21 sets
+print(res[, .N, by = study])
+stopifnot(all(res[, .N, by = study]$N == 21))   
+
+# ---- Annotate ----
+res[, disease    := disease_names[study]]
+res[, set_tissue := sub("_(SB|SCE|GHE)$", "", gene_set)]
+res[, set_class  := sub("^.*_", "", gene_set)]
+res[, matched    := set_tissue == gwas_tissue]           # primary (tissue-matched) tests
+
+counts <- fread(file.path(set_dir, "FCG_v2_set_mapping_counts.csv"))
+res <- merge(res, counts[, .(gene_set = set, n_rat, n_entrez_ids)], by = "gene_set", all.x = TRUE)
+
+# ---- Multiple testing ----
+res[, P_BH_primary := NA_real_]
+res[matched == TRUE, P_BH_primary := p.adjust(P, method = "BH")]   # tissue-matched tests only
+res[, P_BH_all := p.adjust(P, method = "BH")]                      # all tests (exploratory)
+
+# ---- Order and save ----
+res[, `:=`(gwas_tissue = factor(gwas_tissue, tissue_order),
+           set_tissue  = factor(set_tissue,  tissue_order),
+           set_class   = factor(set_class,   class_order),
+           study       = factor(study,       runs$study))]
+setorder(res, gwas_tissue, study, set_tissue, set_class)
+res <- res[, .(disease, study, gwas_tissue, gene_set, set_tissue, set_class, matched,
+               n_rat, n_entrez_ids, NGENES, BETA, BETA_STD, SE, P, P_BH_primary, P_BH_all)]
+
+fwrite(res, file.path(set_dir, "FCG_v2_MAGMA_gene_set_results_all.csv"))
+if (requireNamespace("openxlsx", quietly = TRUE)) {
+  openxlsx::write.xlsx(list(all_tests = res, tissue_matched = res[matched == TRUE]),
+                       file.path(set_dir, "FCG_v2_MAGMA_gene_set_results_all.xlsx"),
+                       firstRow = TRUE, colWidths = "auto")
+}
+
+cat("GWAS:", uniqueN(res$study), "| gene sets:", uniqueN(res$gene_set),
+    "| tests:", nrow(res), "| tissue-matched:", sum(res$matched), "\n")
+res[matched == TRUE][order(P)][1:10]       # strongest primary tests
+```
+
+## 6.3 Figure: tissue-matched gene-set heatmap
+
+Moved to the manuscript R Markdown, chunk 5G (Fig 5G). Input: `gene_sets/FCG_v2/FCG_v2_MAGMA_gene_set_results_all.csv`.
+
+## 6.4 MAGMA gene-level results for genes in the matched sets
+
+For each GWAS, extracts the MAGMA gene-level results of the genes in its tissue-matched sets. Adds genome-wide Bonferroni (`P_bonf_genome`), within-set Bonferroni (`P_bonf_set`) and within-set BH (`P_BH_set`).
+
+- **Input:**
+  - `gene_sets/FCG_v2/FCG_v2_runs.tsv`
+  - `gene_sets/FCG_v2/FCG_v2_set_mapping_detail.csv`
+  - `<Study>/results/<prefix>_gene.genes.out` (14)
+- **Output:**
+  - `gene_sets/FCG_v2/FCG_v2_MAGMA_gene_level_matched_tissue.csv`
+  - R objects `gl`, `runs` (used in 6.5)
+
+```{r magma-gene-level-table}
+library(data.table)
+
+base    <- "/pvol-FCG/files/MAGMA"
+set_dir <- file.path(base, "gene_sets/FCG_v2")
+runs    <- fread(file.path(set_dir, "FCG_v2_runs.tsv"))
+mapping <- fread(file.path(set_dir, "FCG_v2_set_mapping_detail.csv"), colClasses = list(character = "ENTREZID"))
+mapping <- mapping[!is.na(ENTREZID)]
+mapping[, set_tissue := sub("_(SB|SCE|GHE)$", "", set)]
+mapping[, set_class  := sub("^.*_", "", set)]
+
+# Gene-level MAGMA results for one GWAS, restricted to genes in the tissue-matched sets
+gene_level <- function(study, tissue, gene_prefix) {
+  f <- file.path(base, paste0(gene_prefix, ".genes.out"))
+  if (!file.exists(f)) return(NULL)
+  g <- fread(f, colClasses = list(character = "GENE"))
+  n_genome <- nrow(g)                                   # genes tested genome-wide in this GWAS
+
+  m <- mapping[set_tissue == tissue]
+  x <- merge(m, g[, .(ENTREZID = GENE, CHR, NSNPS, ZSTAT, P)], by = "ENTREZID")
+  x[, `:=`(study = study, gwas_tissue = tissue, n_genes_genome = n_genome)]
+
+  # Corrections: genome-wide Bonferroni; within each set (Bonferroni and BH)
+  x[, P_bonf_genome := pmin(P * n_genome, 1)]
+  x[, `:=`(n_tested_in_set = uniqueN(ENTREZID),
+           P_bonf_set = pmin(P * uniqueN(ENTREZID), 1)), by = set]
+  x[, P_BH_set := {u <- unique(.SD[, .(ENTREZID, P)]); p.adjust(u$P, "BH")[match(ENTREZID, u$ENTREZID)]},
+    by = set]
+  x
+}
+
+gl <- rbindlist(Map(gene_level, runs$study, runs$tissue, runs$gene_prefix), fill = TRUE)
+setcolorder(gl, c("study", "gwas_tissue", "set", "set_class", "rat_gene", "human_gene", "ENTREZID",
+                  "CHR", "NSNPS", "ZSTAT", "P", "P_bonf_set", "P_BH_set", "P_bonf_genome",
+                  "n_tested_in_set", "n_genes_genome"))
+setorder(gl, gwas_tissue, study, set_class, P)
+fwrite(gl, file.path(set_dir, "FCG_v2_MAGMA_gene_level_matched_tissue.csv"))
+
+# Top genes per study and set class (within-set BH < 0.05)
+print(gl[P_BH_set < 0.05, .(study, set, rat_gene, human_gene, ZSTAT, P, P_BH_set, P_bonf_genome)],
+      nrows = 200)
+```
+
+## 6.5 Nested list of gene-level results
+
+Adds the full disease name and saves the gene-level table as a nested list: tissue -> disease -> set class (SB, SCE, GHE) -> genes sorted by P.
+
+- **Input:**
+  - R objects `gl`, `runs` (6.4)
+- **Output:**
+  - `gene_sets/FCG_v2/FCG_v2_MAGMA_gene_level_nested.RDS`
+  - `gene_sets/FCG_v2/FCG_v2_MAGMA_gene_level_matched_tissue.csv` (rewritten with a `disease` column)
+
+```{r magma-gene-level-nested}
+# Study code -> full disease name with underscores (safe as list names)
+disease_names <- c(
+  PD           = "Parkinsons_disease",
+  LBD          = "Dementia_with_Lewy_bodies",
+  BD_father    = "Bipolar_disorder_biological_father",
+  BD_mother    = "Bipolar_disorder_biological_mother",
+  SCZ          = "Schizophrenia",
+  Asthma       = "Asthma",
+  COPD         = "Chronic_obstructive_pulmonary_disease",
+  MASLD        = "Metabolic_dysfunction_associated_steatotic_liver_disease",
+  Splenomegaly = "Splenomegaly",
+  RA           = "Rheumatoid_arthritis",
+  SLE          = "Systemic_lupus_erythematosus",
+  CKD          = "Chronic_kidney_disease",
+  DKD          = "Diabetic_kidney_disease_in_diabetes",
+  MG           = "Myasthenia_gravis"
+)
+stopifnot(all(unique(gl$study) %in% names(disease_names)))   # every study has a full name
+
+# Add the full disease name as a column
+gl[, disease := disease_names[study]]
+
+# ---- Nested list: tissue -> disease -> set class (SB / SCE / GHE) -> gene table ----
+tissue_order <- c("SN", "PFC", "LUNG", "LIVER", "SPLEEN", "KIDNEY", "MUSCLE")
+class_order  <- c("SB", "SCE", "GHE")
+
+gl_list <- lapply(setNames(nm = intersect(tissue_order, unique(gl$gwas_tissue))), function(tis) {
+  gt <- gl[gwas_tissue == tis]
+  diseases <- disease_names[intersect(runs$study, unique(gt$study))]   # runs-table order
+  lapply(setNames(nm = diseases), function(d) {
+    gs <- gt[disease == d]
+    lapply(setNames(nm = intersect(class_order, unique(gs$set_class))), function(cl) {
+      gs[set_class == cl][order(P)]                                    # sorted by gene-level P
+    })
+  })
+})
+
+saveRDS(gl_list, file.path(set_dir, "FCG_v2_MAGMA_gene_level_nested.RDS"))
+fwrite(gl, file.path(set_dir, "FCG_v2_MAGMA_gene_level_matched_tissue.csv"))   # now includes disease
+
+# Structure overview: number of genes per tissue / disease / class
+str(lapply(gl_list, function(t) lapply(t, function(s) sapply(s, nrow))))
+```
+
+## 6.6 Supplementary table: GWAS summary and ortholog counts
+
+Builds the supplementary Excel file. Sheet 1: study metadata (PubMed IDs and sample descriptions missing from the table are filled from the GWAS Catalog API), plus SNP and gene counts per GWAS. Sheet 2: gene-set ortholog mapping. Sheet 3: column legend.
+
+- **Input:**
+  - `rat_human_map` (1.1)
+  - Cleaned GWAS files, `<prefix>_gene.genes.out` and `<prefix>_gene.log` (14)
+  - `gene_sets/FCG_v2/FCG_v2_set_mapping_counts.csv`
+  - GWAS Catalog REST API
+- **Output:**
+  - `gene_sets/FCG_v2/Supplementary_Table_GWAS_summary.xlsx`
+- **Note:** The COPD PubMed ID and MASLD sample fields are still NA and must be filled by hand.
+
+```{r supp-table-gwas}
+library(data.table)
+library(AnnotationDbi)
+library(org.Hs.eg.db)
+
+base     <- "/pvol-FCG/files/MAGMA"
+set_dir  <- file.path(base, "gene_sets/FCG_v2")
+out_xlsx <- file.path(set_dir, "Supplementary_Table_GWAS_summary.xlsx")
+
+# ---- 1. Study metadata (from the GWAS Catalog; NA = still to be filled) ----
+meta <- fread(text = "
+study|tissue|disease|gcst|pmid|ancestry|sample_description|cases|controls|build|ld_panel|n_option|clean_file|gene_prefix
+PD|Substantia nigra|Parkinson's disease|GCST90275127|38155330|EUR, EAS, HIS|35,261 European ancestry cases, 543,152 European ancestry controls, 6,724 East Asian ancestry cases, 24,851 East Asian ancestry controls, 807 Hispanic or Latin American cases, 690 Hispanic or Latin American controls|42792|568693|GRCh37|EUR 524 + EAS 84 + AMR 6|N=611485|PD_GWAS/PD_GCST90275127_MAGMA_P_FE_clean.txt|PD_GWAS/results/PDmix_FE_gene
+LBD|Substantia nigra|Dementia with Lewy bodies|GCST90001390|33589841|EUR|2,591 European ancestry cases, 4,027 European ancestry controls|2591|4027|GRCh38|EUR 524|N=6618|LBD_GWAS/LBD_GCST90001390_MAGMA_P_clean.txt|LBD_GWAS/results/LBD_gene
+SCZ|Prefrontal cortex|Schizophrenia|GCST90018919|34594039|EUR, EAS|6,334 European ancestry cases, 445,120 European ancestry controls, 99 East Asian ancestry cases, 177,794 East Asian ancestry controls|6433|622914|GRCh37|EUR 524 + EAS 8|N=629347|Schizophrenia_GWAS/SCZ_GCST90018919_MAGMA_P_clean.txt|Schizophrenia_GWAS/results/SCZ_gene
+BD_father|Prefrontal cortex|Bipolar disorder (biological father)|GCST90479577|39024449|AFR, EUR, HIS|323 African American or Afro-Caribbean cases, 55,182 African American or Afro-Caribbean controls, 2,341 European ancestry cases, 313,327 European ancestry controls, 216 Hispanic or Latin American cases, 29,098 Hispanic or Latin American controls|2880|397607|GRCh38|EUR 524 + AFR 72 + AMR 48|per-SNP N|Bipolar_BioFather_GWAS/BDfather_GCST90479577_MAGMA_P_clean.txt|Bipolar_BioFather_GWAS/results/BDfather_gene
+BD_mother|Prefrontal cortex|Bipolar disorder (biological mother)|GCST90479698|39024449|AFR, EUR, HIS|612 African American or Afro-Caribbean cases, 54,893 African American or Afro-Caribbean controls, 4,609 European ancestry cases, 311,059 European ancestry controls, 454 Hispanic or Latin American cases, 28,860 Hispanic or Latin American controls|5675|394812|GRCh38|EUR 524 + AFR 70 + AMR 52|per-SNP N|Bipolar_BioMother_GWAS/BDmother_GCST90479698_MAGMA_P_clean.txt|Bipolar_BioMother_GWAS/results/BDmother_gene
+Asthma|Lung|Asthma|GCST90399687|36777996|EUR, EAS, AFR, SAS, AMR, MID|121,940 European ancestry cases, 1,254,131 European ancestry controls, 18,549 East Asian ancestry cases, 322,655 East Asian ancestry controls, 5,051 African ancestry cases, 27,607 African ancestry controls, 4,015 South Asian ancestry cases, 27,091 South Asian ancestry controls, 4,069 Admixed American ancestry cases, 14,104 Admixed American ancestry controls, 139 Middle Eastern ancestry cases, 1,434 Middle Eastern ancestry controls|153763|1647022|GRCh38|EUR 524 + EAS 83 + AFR 20 + SAS 16 + AMR 15|per-SNP N|Asthma_GWAS/Asthma_GCST90399687_MAGMA_P_clean.txt|Asthma_GWAS/results/Asthma_gene
+COPD|Lung|Chronic obstructive pulmonary disease|GCST90399695|NA|EUR, EAS, AFR, SAS, AMR|58,559 European ancestry cases, 937,358 European ancestry controls, 19,044 East Asian ancestry cases, 310,689 East Asian ancestry controls, 1,978 African ancestry cases, 27,704 African ancestry controls, 484 South Asian ancestry cases, 21,464 South Asian ancestry controls, 1,503 Admixed American ancestry cases, 13,583 Admixed American ancestry controls|81568|1310798|GRCh38|EUR 524 + EAS 171 + AFR 18 + AMR 13 + SAS 5|per-SNP N|COPD_GWAS/COPD_GCST90399695_MAGMA_P_clean.txt|COPD_GWAS/results/COPD_gene
+MASLD|Liver|Metabolic dysfunction-associated steatotic liver disease|GCST90091033|NA|EUR|NA|NA|NA|GRCh37|EUR 524|N=778614|MASLD_GWAS/MASLD_GCST90091033_MAGMA_P_clean.txt|MASLD_GWAS/results/MASLD_gene
+SLE|Spleen|Systemic lupus erythematosus|GCST90558100|40262193|EUR|6,547 European ancestry cases, 648,130 European ancestry controls|6547|648130|GRCh37|EUR 524|N=654677|SLE_GWAS/SLE_GCST90558100_MAGMA_P_clean.txt|SLE_GWAS/results/SLE_gene
+Splenomegaly|Spleen|Splenomegaly|GCST90480363|39024449|AFR, EUR, HIS|266 African American or Afro-Caribbean cases, 121,247 African American or Afro-Caribbean controls, 3,254 European ancestry cases, 443,293 European ancestry controls, 333 Hispanic or Latin American cases, 59,065 Hispanic or Latin American controls|3853|623605|GRCh38|EUR 524 + AFR 43 + AMR 54|per-SNP N|Splenomegaly_GWAS/Spleno_GCST90480363_MAGMA_P_clean.txt|Splenomegaly_GWAS/results/Spleno_gene
+RA|Spleen|Rheumatoid arthritis|GCST90480500|39024449|AFR, EUR, HIS|2,384 African American or Afro-Caribbean cases, 118,038 African American or Afro-Caribbean controls, 10,479 European ancestry cases, 436,161 European ancestry controls, 1,166 Hispanic or Latin American cases, 58,205 Hispanic or Latin American controls|14029|612404|GRCh38|EUR 524 + AFR 120 + AMR 59|per-SNP N|RA_GWAS/RA_GCST90480500_MAGMA_P_clean.txt|RA_GWAS/results/RA_gene
+CKD|Kidney|Chronic kidney disease|GCST008065|31152163|EUR|64,164 European ancestry cases, 561,055 European ancestry controls|64164|561055|GRCh37|EUR 524|per-SNP N|CKD_GWAS/CKD_GCST008065_MAGMA_P_clean.txt|CKD_GWAS/results/CKD_gene
+DKD|Kidney|Diabetic kidney disease in diabetes|GCST005881|29703844|EUR, Asian|4,579 European ancestry cases, 7,777 European ancestry controls, 7,272 Asian cases, 8,775 Asian controls, 465 Chinese ancestry cases, 154 Chinese ancestry controls, 156 Indian ancestry cases, 66 Indian ancestry controls, 202 Malay ancestry cases, 21 Malay ancestry controls|12674|16793|GRCh37|EUR 524|per-SNP N|DKD_GWAS/DKD_GCST005881_MAGMA_P_clean.txt|DKD_GWAS/results/DKD_gene
+MG|Skeletal muscle|Myasthenia gravis|GCST90432156|39537604|EUR|5,708 European ancestry cases, 432,028 European ancestry controls|5708|432028|GRCh37|EUR 524|N=437736|MyastheniaGravis_GWAS/MG_GCST90432156_MAGMA_P_clean.txt|MyastheniaGravis_GWAS/results/MG_gene
+", sep = "|", na.strings = "NA", colClasses = "character")
+meta[, `:=`(cases = as.integer(cases), controls = as.integer(controls))]
+
+# ---- 2. Fill remaining PubMed IDs and sample descriptions from the GWAS Catalog API ----
+`%||%` <- function(a, b) if (is.null(a) || length(a) == 0) b else a
+fetch_catalog <- function(gcst) {
+  url <- paste0("https://www.ebi.ac.uk/gwas/rest/api/studies/", gcst)
+  j <- tryCatch(jsonlite::fromJSON(url), error = function(e) NULL)
+  if (is.null(j)) return(list(pmid = NA_character_, desc = NA_character_))
+  list(pmid = as.character(j$publicationInfo$pubmedId %||% NA),
+       desc = as.character(j$initialSampleSize %||% NA))
+}
+if (requireNamespace("jsonlite", quietly = TRUE)) {
+  for (i in which(is.na(meta$pmid) | is.na(meta$sample_description))) {
+    info <- fetch_catalog(meta$gcst[i])
+    if (is.na(meta$pmid[i]))               meta$pmid[i] <- info$pmid
+    if (is.na(meta$sample_description[i])) meta$sample_description[i] <- info$desc
+  }
+}
+
+# ---- 3. Counts per GWAS: SNPs, human genes, rat orthologs ----
+ortho_map <- rat_human_map
+setDT(ortho_map)
+ortho_map <- unique(ortho_map[!is.na(human_gene) & human_gene != "" &
+                              !is.na(rat_gene) & rat_gene != "", .(rat_gene, human_gene)])
+class(ortho_map)   # should include "data.table"
+nrow(ortho_map)
+
+count_lines <- function(f) as.integer(system(sprintf("wc -l < %s", shQuote(f)), intern = TRUE))
+
+per_study <- rbindlist(lapply(seq_len(nrow(meta)), function(i) {
+  m <- meta[i]
+  clean <- file.path(base, m$clean_file)
+  gout  <- file.path(base, paste0(m$gene_prefix, ".genes.out"))
+  glog  <- file.path(base, paste0(m$gene_prefix, ".log"))
+  if (!file.exists(clean) || !file.exists(gout) || !file.exists(glog)) {
+    message("Missing files for ", m$study); return(data.table(study = m$study))
+  }
+
+  # SNPs in the cleaned GWAS file, and SNPs used by MAGMA (present in GWAS and LD panel)
+  n_snp_gwas <- count_lines(clean) - 1L
+  log_line   <- grep("valid SNP p-values", readLines(glog), value = TRUE)[1]
+  n_snp_used <- as.integer(sub(".*for ([0-9]+) SNPs in data.*", "\\1", log_line))
+
+  # Human genes tested in MAGMA gene-level analysis (Entrez -> symbol)
+  g <- fread(gout, select = "GENE", colClasses = "character")
+  sym <- suppressMessages(AnnotationDbi::mapIds(org.Hs.eg.db, keys = g$GENE, keytype = "ENTREZID",
+                                                column = "SYMBOL", multiVals = "first"))
+  symbols <- unique(na.omit(sym))
+
+  # Of those human genes, how many have a rat ortholog, and how many rat genes they map to
+  orth <- ortho_map[human_gene %in% symbols]
+
+  data.table(study = m$study,
+             n_snps_gwas_clean               = n_snp_gwas,
+             n_snps_used_in_magma            = n_snp_used,
+             n_human_genes_tested            = nrow(g),
+             n_human_gene_symbols            = length(symbols),
+             n_human_genes_with_rat_ortholog = uniqueN(orth$human_gene),
+             n_rat_orthologous_genes         = uniqueN(orth$rat_gene))
+}), fill = TRUE)
+
+summary_tab <- merge(meta[, !c("clean_file", "gene_prefix")], per_study, by = "study", sort = FALSE)
+setnames(summary_tab,
+         c("study", "tissue", "disease", "gcst", "pmid", "ancestry", "sample_description",
+           "cases", "controls", "build", "ld_panel", "n_option"),
+         c("Study", "Tissue", "Disease", "GWAS Catalog ID", "PubMed ID", "Ancestry",
+           "Cases / controls by ancestry", "Total cases", "Total controls",
+           "Genome build (GWAS)", "LD reference panel (1000G, GRCh38)", "Sample size in MAGMA"))
+
+# ---- 4. Gene-set ortholog mapping (rat -> human) ----
+set_tab <- fread(file.path(set_dir, "FCG_v2_set_mapping_counts.csv"))
+setnames(set_tab, c("set", "n_rat", "n_rat_with_ortho", "n_human", "n_human_entrez",
+                    "n_entrez_ids", "n_in_gene_loc", "n_symbol_multi_entrez"),
+         c("Gene set", "Rat genes", "Rat genes with human ortholog", "Human orthologs (symbols)",
+           "Human orthologs with Entrez ID", "Entrez IDs in set file",
+           "Entrez IDs in gene background (41,769)", "Symbols mapping to >1 Entrez ID"))
+
+# ---- 5. Column legend ----
+legend <- data.table(
+  Column = c("Genome build (GWAS)", "LD reference panel (1000G, GRCh38)", "Sample size in MAGMA",
+             "n_snps_gwas_clean", "n_snps_used_in_magma", "n_human_genes_tested",
+             "n_human_gene_symbols", "n_human_genes_with_rat_ortholog", "n_rat_orthologous_genes"),
+  Description = c(
+    "Genome build of the original summary statistics. SNPs were matched to the GRCh38 reference by rsID; GRCh37 files without rsIDs were mapped by chr:pos and alleles using 1000G GRCh37.",
+    "Samples in the ancestry-matched 1000 Genomes LD reference (all 524 unrelated EUR plus other ancestries in proportion to effective sample size).",
+    "Per-SNP N from the summary statistics where available; otherwise the total sample size.",
+    "SNPs in the harmonised GWAS file (valid rsID, 0 < P <= 1, conflicting duplicates removed).",
+    "SNPs present in both the GWAS and the LD reference panel, used by MAGMA.",
+    "Human genes (NCBI GRCh38.p14, Entrez) with at least one such SNP, tested in MAGMA gene-level analysis.",
+    "Tested genes with an official human gene symbol (org.Hs.eg.db).",
+    "Tested human genes with at least one rat ortholog in the rat-human ortholog map.",
+    "Unique rat genes orthologous to the tested human genes."))
+
+# ---- 6. Write Excel ----
+openxlsx::write.xlsx(list(GWAS_summary       = summary_tab,
+                          Gene_set_orthologs = set_tab,
+                          Column_legend      = legend),
+                     out_xlsx, firstRow = TRUE, colWidths = "auto")
+
+# Fields still to fill by hand
+print(summary_tab[is.na(`PubMed ID`) | is.na(`Cases / controls by ancestry`),
+                  .(Study, `GWAS Catalog ID`, `PubMed ID`, `Cases / controls by ancestry`)])
+# Count summary for checking
+print(summary_tab[, .(Study, `Genome build (GWAS)`, n_snps_gwas_clean, n_snps_used_in_magma,
+                      n_human_genes_tested, n_human_gene_symbols,
+                      n_human_genes_with_rat_ortholog, n_rat_orthologous_genes)])
+```
+
+# 7. Conditional gene-set analysis (sensitivity analysis)
+
+Genes expressed in a tissue may be enriched for genetic association with diseases of that tissue regardless of sex bias. Each tissue-matched gene set is therefore tested against its own background: all genes included in the differential-expression analysis from which it was derived (SB: all genes in the WT DESeq2 model; SCE and GHE: all genes in the FCG DESeq2 model). The background is mapped to human Entrez IDs in the same way as the gene sets and included as a covariate in the MAGMA gene-set regression (`--model condition-hide`). Each set is thus compared with the other genes in its background, not with all genes in the genome. Liver is not analysed (no rat expression data), which gives 39 tests (13 GWAS x 3 sets). P values are BH-corrected over these 39 tests, and the unconditional results for the same tests are corrected in the same way. A set is considered robust to tissue expression if FDR < 0.05 both before and after conditioning.
+
+MAGMA conditions single-gene results only in the gene analysis step, on individual-level covariates or SNPs, which requires raw genotype data (`--covar`, MAGMA v1.10 manual, Gene Analysis); this is not available for the summary statistics used here. Conditioning on the tissue background is therefore done in the gene-level regression model (gene-set analysis), which yields results per gene set. 
+
+Per-gene output of this conditional model is obtained with `--settings gene-info` (manual, Gene-level Analysis, Output): for every gene it gives the Z-score used in the analysis and the fitted and residual values of the base model (intercept + conditioned-on background), without a per-gene p-value (7.4).
+
+## 7.1 Background sets
+
+For each tissue and class, writes a two-line MAGMA set file: the existing set and its background (`<TISSUE>_<CLS>_bg`). Checks that re-mapping reproduces the existing set files, that every set gene lies in its background, and that each set is a subset of its background at the Entrez level.
+
+- **Input:**
+  - `gene_sets/FCG_v2/<TISSUE>_sets_MAGMA.txt` (5.1)
+  - `GHE_SCE_sbgenes_by_tissue (1).RDS`, `sex_effect_by_tissue.RDS`
+  - `ortho_rat_human_v3.RDS`
+  - `gene_annotation_GRCh38/NCBI_GRCh38.p14_gene_clean.loc`
+- **Output:**
+  - `gene_sets/FCG_v2/<TISSUE>_<SB|SCE|GHE>_cond_MAGMA.txt` (18)
+  - `gene_sets/FCG_v2/FCG_v2_background_set_counts.csv` (background sizes; read by 7.3, 8.1 and 8.2 so all use identical backgrounds)
+
+```{r cond-backgrounds}
+rm(list = ls())
+library(data.table)
+library(AnnotationDbi)
+library(org.Hs.eg.db)
+
+base    <- "/pvol-FCG/files/MAGMA"
+out_dir <- file.path(base, "gene_sets/FCG_v2")
+
+# ---- Inputs (same files as the FCG_v2 set-building chunk) ----
+GHE_SCE_rats_degs    <- readRDS(file.path(base, "GHE_SCE_sbgenes_by_tissue (1).RDS"))
+sex_effect_by_tissue <- readRDS(file.path(base, "sex_effect_by_tissue.RDS"))
+
+ortho_map <- as.data.table(readRDS(file.path(base, "ortho_rat_human_v3.RDS")))
+colnames(ortho_map)[3:4] <- c("rat_gene", "human_gene")
+stopifnot(all(c("rat_gene", "human_gene") %in% names(ortho_map)))
+gene_loc <- fread(file.path(base, "gene_annotation_GRCh38/NCBI_GRCh38.p14_gene_clean.loc"),
+                  header = FALSE, select = 1, col.names = "ENTREZID", colClasses = "character")
+
+# Six tissues with rat data (no liver)
+tissue_code <- c("kidney" = "KIDNEY", "muscle" = "MUSCLE", "lung" = "LUNG",
+                 "substantia nigra" = "SN", "PFC" = "PFC", "spleen" = "SPLEEN")
+stopifnot(all(names(tissue_code) %in% names(sex_effect_by_tissue)),
+          all(names(tissue_code) %in% names(GHE_SCE_rats_degs)))
+
+# ---- Human symbol -> Entrez: official SYMBOL first, then unambiguous ALIAS (same as the set-building code) ----
+symbol_to_entrez <- function(symbols) {
+  symbols <- unique(symbols)
+  by_sym <- suppressMessages(AnnotationDbi::select(org.Hs.eg.db, keys = symbols,
+                                                   keytype = "SYMBOL", columns = "ENTREZID"))
+  by_sym <- as.data.table(by_sym)[!is.na(ENTREZID)]
+  setnames(by_sym, "SYMBOL", "human_gene"); by_sym[, source := "SYMBOL"]
+
+  left <- setdiff(symbols, by_sym$human_gene)
+  by_alias <- data.table(human_gene = character(), ENTREZID = character(), source = character())
+  if (length(left) > 0) {
+    a <- suppressMessages(tryCatch(AnnotationDbi::select(org.Hs.eg.db, keys = left,
+                                                         keytype = "ALIAS", columns = "ENTREZID"),
+                                   error = function(e) NULL))
+    if (!is.null(a)) {
+      a <- as.data.table(a)[!is.na(ENTREZID)]
+      a <- a[, if (uniqueN(ENTREZID) == 1) .SD[1], by = ALIAS]   # drop ambiguous aliases
+      setnames(a, "ALIAS", "human_gene"); a[, source := "ALIAS"]
+      by_alias <- a
+    }
+  }
+  rbind(by_sym, by_alias, use.names = TRUE)
+}
+
+# ---- Rat genes -> human orthologs -> Entrez (same as the set-building code) ----
+map_rat_set <- function(rat_genes) {
+  rat_genes <- unique(rat_genes)
+  orth <- unique(ortho_map[rat_gene %in% rat_genes, .(rat_gene, human_gene)])
+  orth <- orth[!is.na(human_gene) & human_gene != ""]
+  ent  <- symbol_to_entrez(orth$human_gene)
+  mapping <- merge(orth, ent, by = "human_gene", all.x = TRUE)
+  list(entrez = unique(na.omit(mapping$ENTREZID)),
+       n_rat = length(rat_genes), n_rat_with_ortho = uniqueN(orth$rat_gene))
+}
+
+# ---- Per tissue and class: set + its own background -> <CODE>_<CLS>_cond_MAGMA.txt ----
+bg_counts <- list()
+for (tis in names(tissue_code)) {
+  code <- tissue_code[[tis]]
+  message("Tissue ", code)
+
+  # Existing SB / SCE / GHE sets (set name, then Entrez IDs)
+  set_file  <- file.path(out_dir, paste0(code, "_sets_MAGMA.txt"))
+  stopifnot(file.exists(set_file))
+  set_lines <- readLines(set_file)
+  names(set_lines) <- sapply(strsplit(set_lines, "\t"), `[`, 1)
+  set_ids   <- lapply(strsplit(set_lines, "\t"), `[`, -1)
+  names(set_ids) <- names(set_lines)
+
+  # Rat genes in each set
+  rat <- list(SB  = sex_effect_by_tissue[[tis]]$sb_genes,
+              SCE = GHE_SCE_rats_degs[[tis]]$SCE_DEGs,
+              GHE = GHE_SCE_rats_degs[[tis]]$GHE_DEGs)
+
+  # Backgrounds: all genes in the DE analysis that could have produced the set (no padj filter)
+  #   SB:        all genes in the WT dds
+  #   SCE / GHE: all genes in the FCG dds
+  wt_genes  <- rownames(sex_effect_by_tissue[[tis]]$dds)
+  fcg_genes <- rownames(GHE_SCE_rats_degs[[tis]]$dds)
+  stopifnot(length(wt_genes) > 0, length(fcg_genes) > 0)
+  both_genes <- fcg_genes   # SCE / GHE background = all input genes of the FCG dds
+  bg_rat <- list(SB = wt_genes, SCE = both_genes, GHE = both_genes)
+
+  for (cls in c("SB", "SCE", "GHE")) {
+    set_name <- paste0(code, "_", cls)
+    bg_name  <- paste0(code, "_", cls, "_bg")
+    stopifnot(set_name %in% names(set_ids))
+
+    # Consistency check: re-mapping reproduces the existing set file
+    if (!setequal(map_rat_set(rat[[cls]])$entrez, set_ids[[set_name]])) {
+      stop(set_name, ": re-mapped IDs differ from the existing set file")
+    }
+
+    # Rat-level check: every set gene must be in its background
+    out_of_bg <- setdiff(rat[[cls]], bg_rat[[cls]])
+    if (length(out_of_bg) > 0) {
+      stop(set_name, ": ", length(out_of_bg), " set genes not in the background, e.g. ",
+           paste(head(out_of_bg, 5), collapse = ", "),
+           " (check the two-tier definition: are all SCE/GHE genes in the WT dds?)")
+    }
+
+    # Map background and keep the set a subset at the Entrez level
+    bg <- map_rat_set(bg_rat[[cls]])
+    missing <- setdiff(set_ids[[set_name]], bg$entrez)
+    bg_ids  <- unique(c(bg$entrez, missing))
+    stopifnot(all(set_ids[[set_name]] %in% bg_ids))
+
+    # Two-line set file: the set and its background
+    out_file <- file.path(out_dir, paste0(set_name, "_cond_MAGMA.txt"))
+    writeLines(c(set_lines[[set_name]], paste(c(bg_name, bg_ids), collapse = "\t")), out_file)
+    stopifnot(length(readLines(out_file)) == 2)
+
+    bg_counts[[set_name]] <- data.table(tissue = code, set = set_name,
+                                        n_wt_dds = length(wt_genes),
+                                        n_fcg_dds = length(fcg_genes),
+                                        n_set_rat = length(unique(rat[[cls]])),
+                                        n_set_entrez = length(set_ids[[set_name]]),
+                                        n_bg_rat = length(bg_rat[[cls]]),
+                                        n_bg_rat_with_ortho = bg$n_rat_with_ortho,
+                                        n_bg_entrez = length(bg_ids),
+                                        n_bg_in_gene_loc = sum(bg_ids %in% gene_loc$ENTREZID),
+                                        n_set_ids_added = length(missing))
+  }
+}
+
+bg_tab <- rbindlist(bg_counts)
+print(bg_tab)
+fwrite(bg_tab, file.path(out_dir, "FCG_v2_background_set_counts.csv"))
+list.files(out_dir, pattern = "_(SB|SCE|GHE)_cond_MAGMA.txt$")   # expect 18 files
+```
+
+## 7.2 Conditional MAGMA runs
+
+Runs MAGMA gene-set analysis three times per GWAS (SB, SCE, GHE), each conditioned on its own background (`--model condition-hide=<TISSUE>_<CLS>_bg`). `--settings gene-info` adds per-gene output for all genes in the analysis (`.gsa.genes.out`); it does not change the model or the gene-set results. For gene sets significant in the run, MAGMA also writes `.gsa.sets.genes.out` automatically. Earlier `.ALL_FCGv2` results are not touched.
+
+- **Input:**
+  - `gene_sets/FCG_v2/<TISSUE>_<CLS>_cond_MAGMA.txt` (18)
+  - `gene_sets/FCG_v2/FCG_v2_runs.tsv`
+  - `<Study>/results/<prefix>_gene.genes.raw` (13)
+- **Output:**
+  - `<Study>/results/<prefix>_gene.cond_SB.gsa.out`, `.cond_SCE.gsa.out`, `.cond_GHE.gsa.out` and `.log` (39)
+  - `<Study>/results/<prefix>_gene.cond_{SB,SCE,GHE}.gsa.genes.out` (39; per-gene output, read by 7.4)
+  - `<Study>/results/<prefix>_gene.cond_{SB,SCE,GHE}.gsa.sets.genes.out` (only for significant sets)
+
+```{bash cond-magma}
+MAGMA=/pvol-FCG/files/MAGMA/software/magma_v1.10/magma
+BASE=/pvol-FCG/files/MAGMA
+SETDIR=$BASE/gene_sets/FCG_v2
+
+ls -1 $SETDIR/*_{SB,SCE,GHE}_cond_MAGMA.txt | wc -l      # expect 18
+
+# Each matched set conditioned on its own background; liver skipped (no rat data)
+# Existing .ALL_FCGv2 results are not touched; new outputs end in .cond_SB / .cond_SCE / .cond_GHE
+# --settings gene-info: per-gene output for all genes (.gsa.genes.out), MAGMA manual "Basic analysis" / "Output"
+tail -n +2 $SETDIR/FCG_v2_runs.tsv | while IFS=$'\t' read -r STUDY TISSUE PREFIX; do
+  [[ $TISSUE == "LIVER" ]] && { echo "SKIP $STUDY: no rat liver data"; continue; }
+  RAW=$BASE/$PREFIX.genes.raw
+  if [[ ! -s $RAW ]]; then echo "SKIP $STUDY: no genes.raw"; continue; fi
+  for CLS in SB SCE GHE; do
+    SETF=$SETDIR/${TISSUE}_${CLS}_cond_MAGMA.txt
+    OUT=$BASE/$PREFIX.cond_${CLS}
+    if [[ ! -s $SETF ]]; then echo "SKIP $STUDY $CLS: no set file"; continue; fi
+    $MAGMA --gene-results $RAW --set-annot $SETF \
+      --model condition-hide=${TISSUE}_${CLS}_bg \
+      --settings gene-info \
+      --out $OUT \
+      < /dev/null > /dev/null 2>&1 \
+      && echo "OK   $STUDY $CLS" || echo "FAIL $STUDY $CLS: see $OUT.log"
+  done
+done
+
+# Expect 39 result files and 39 per-gene files (13 GWAS x 3 sets)
+ls -1 $BASE/*/results/*.cond_{SB,SCE,GHE}.gsa.out | wc -l
+ls -1 $BASE/*/results/*.cond_{SB,SCE,GHE}.gsa.genes.out | wc -l
+# Per-gene files written automatically for significant sets
+ls -1 $BASE/*/results/*.cond_{SB,SCE,GHE}.gsa.sets.genes.out 2>/dev/null
+```
+
+## 7.3 Conditional vs unconditional results
+
+Combines the 39 conditional results with the matching unconditional results, applies BH over the same 39 tests to both (`P_BH_orig`, `P_BH_cond`) and classifies each set as significant in both, lost after conditioning, only after conditioning, or not significant.
+
+- **Input:**
+  - `gene_sets/FCG_v2/FCG_v2_runs.tsv`
+  - `<prefix>_gene.cond_{SB,SCE,GHE}.gsa.out` (39)
+  - `gene_sets/FCG_v2/FCG_v2_MAGMA_gene_set_results_all.csv`
+  - `gene_sets/FCG_v2/FCG_v2_background_set_counts.csv`
+- **Output:**
+  - `gene_sets/FCG_v2/FCG_v2_MAGMA_matched_conditional_vs_original.csv` and `.xlsx`
+  - R object `conditional_geneSet_res`
+
+```{r cond-compare}
+rm(list = ls())
+library(data.table)
+
+base    <- "/pvol-FCG/files/MAGMA"
+set_dir <- file.path(base, "gene_sets/FCG_v2")
+runs    <- fread(file.path(set_dir, "FCG_v2_runs.tsv"))[tissue != "LIVER"]   # no rat liver data
+stopifnot(nrow(runs) == 13)
+
+# ---- Conditional results: one file per GWAS and class ----
+read_cond <- function(study, tissue, gene_prefix, cls) {
+  f <- file.path(base, paste0(gene_prefix, ".cond_", cls, ".gsa.out"))
+  if (!file.exists(f)) stop("Missing: ", f)
+  x <- fread(cmd = sprintf("grep -v '^#' %s", f))
+  x <- x[VARIABLE == paste0(tissue, "_", cls)]
+  stopifnot(nrow(x) == 1)
+  x[, .(study, gene_set = VARIABLE, NGENES_cond = NGENES,
+        BETA_cond = BETA, SE_cond = SE, P_cond = P)]
+}
+grid <- runs[, .(cls = c("SB", "SCE", "GHE")), by = .(study, tissue, gene_prefix)]
+cond <- rbindlist(Map(read_cond, grid$study, grid$tissue, grid$gene_prefix, grid$cls))
+stopifnot(nrow(cond) == 39)
+
+# ---- Original (unconditional) tissue-matched results, liver removed ----
+orig <- fread(file.path(set_dir, "FCG_v2_MAGMA_gene_set_results_all.csv"))
+orig <- orig[matched == TRUE & gwas_tissue != "LIVER" & study %in% runs$study,
+             .(disease, study, gwas_tissue, gene_set, set_class, NGENES, BETA, SE, P, P_BH_primary)]
+stopifnot(nrow(orig) == 39)
+
+# BH over the same 39 tests for both analyses (old P_BH_primary used 42 tests incl. liver)
+orig[, P_BH_orig := p.adjust(P, method = "BH")]
+
+cmp <- merge(orig, cond, by = c("study", "gene_set"))
+stopifnot(nrow(cmp) == 39, all(cmp$NGENES == cmp$NGENES_cond))   # same genes tested in both
+cmp[, P_BH_cond := p.adjust(P_cond, method = "BH")]
+
+cmp[, robust := fcase(P_BH_orig < 0.05 & P_BH_cond <  0.05, "significant in both",
+                      P_BH_orig < 0.05 & P_BH_cond >= 0.05, "lost after conditioning",
+                      P_BH_orig >= 0.05 & P_BH_cond < 0.05, "only after conditioning",
+                      default = "not significant")]
+
+# Background sizes for reporting
+bg <- fread(file.path(set_dir, "FCG_v2_background_set_counts.csv"))
+cmp <- merge(cmp, bg[, .(gene_set = set, n_bg_rat, n_bg_entrez)], by = "gene_set", all.x = TRUE)
+
+# ---- Order and save ----
+tissue_order <- c("SN", "PFC", "LUNG", "SPLEEN", "KIDNEY", "MUSCLE")
+cmp[, `:=`(gwas_tissue = factor(gwas_tissue, tissue_order),
+           set_class   = factor(set_class, c("SB", "SCE", "GHE")),
+           study       = factor(study, runs$study))]
+setorder(cmp, gwas_tissue, study, set_class)
+setcolorder(cmp, c("disease", "study", "gwas_tissue", "gene_set", "set_class", "NGENES",
+                   "n_bg_rat", "n_bg_entrez",
+                   "BETA", "SE", "P", "P_BH_orig", "BETA_cond", "SE_cond", "P_cond", "P_BH_cond",
+                   "robust", "P_BH_primary", "NGENES_cond"))
+
+out_csv <- file.path(set_dir, "FCG_v2_MAGMA_matched_conditional_vs_original.csv")
+fwrite(cmp, out_csv)
+if (requireNamespace("openxlsx", quietly = TRUE)) {
+  openxlsx::write.xlsx(cmp, sub("\\.csv$", ".xlsx", out_csv), firstRow = TRUE, colWidths = "auto")
+}
+
+conditional_geneSet_res <- cmp
+
+print(cmp[, .(disease, gene_set, NGENES, n_bg_entrez,
+              BETA = signif(BETA, 2), P = signif(P, 2), P_BH_orig = signif(P_BH_orig, 2),
+              BETA_cond = signif(BETA_cond, 2), P_cond = signif(P_cond, 2),
+              P_BH_cond = signif(P_BH_cond, 2), robust)], nrows = 100)
+print(cmp[, .N, by = robust])
+
+
+#
+#######
+gene_set_association <- read.csv('/pvol-FCG/files/MAGMA/gene_sets/FCG_v2/FCG_v2_MAGMA_matched_conditional_vs_original.csv')
+```
+
+## 7.4 Per-gene output of the conditional analysis
+
+For every gene in each of the 39 tissue-matched sets, reads the per-gene output of the conditional model (`.gsa.genes.out`, 7.2). Columns are used as defined in the MAGMA v1.10 manual:
+
+- `ZSTAT`: the gene Z-score used in the analysis (outlier-truncated, with the internal covariates gene size, gene density and inverse mean MAC regressed out)
+- `P`: the gene p-value from the gene analysis (not truncated)
+- `ZFITTED_BASE`, `ZRESID_BASE`: fitted and residual values of the base model (intercept + the conditioned-on background `<TISSUE>_<CLS>_bg`). `ZRESID_BASE` is the gene's association relative to its tissue background; the manual provides it for post-hoc outlier checks, i.e. whether single genes drive a set result. It has no p-value.
+
+Gene-level significance is not part of the conditional model. It is reported from the gene p-value with Bonferroni correction over all genes in the analysis (the usual MAGMA gene-level threshold; BH is given as well). Each gene is annotated with its rat ortholog(s) and the log2FC / padj of the model that defines the set, using the same symbol-to-Entrez mapping as the set files. The lead SNP is an annotation from the GWAS summary statistics, not a MAGMA output: the SNP with the smallest GWAS p-value among the SNPs MAGMA assigned to the gene (`.genes.annot`).
+
+- **Input:**
+  - `gene_sets/FCG_v2/FCG_v2_runs.tsv`
+  - `gene_sets/FCG_v2/<TISSUE>_<CLS>_cond_MAGMA.txt` (18)
+  - `<prefix>_gene.cond_{SB,SCE,GHE}.gsa.genes.out` and `.gsa.out` (39 each, 7.2)
+  - `gene_sets/FCG_v2/FCG_v2_MAGMA_matched_conditional_vs_original.csv` (7.3)
+  - `GHE_SCE_sbgenes_by_tissue (1).RDS`, `sex_effect_by_tissue.RDS`, `ortho_rat_human_v3.RDS`
+  - Cleaned GWAS files (`<Study>/*_clean.txt`), `<prefix>_gene.log` and the `.genes.annot` it names
+- **Output:**
+  - `gene_sets/FCG_v2/conditional_per_gene/FCG_v2_MAGMA_conditional_per_gene.csv` and `.xlsx`
+
+```{r cond-per-gene}
+rm(list = ls())
+library(data.table)
+library(AnnotationDbi)
+library(org.Hs.eg.db)
+
+base    <- "/pvol-FCG/files/MAGMA"
+set_dir <- file.path(base, "gene_sets/FCG_v2")
+out_dir <- file.path(set_dir, "conditional_per_gene")
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+# Cleaned GWAS files (SNP, P[, N]); used only for the lead-SNP annotation
+clean_files <- c(
+  PD           = "PD_GWAS/PD_GCST90275127_MAGMA_P_FE_clean.txt",
+  LBD          = "LBD_GWAS/LBD_GCST90001390_MAGMA_P_clean.txt",
+  BD_father    = "Bipolar_BioFather_GWAS/BDfather_GCST90479577_MAGMA_P_clean.txt",
+  BD_mother    = "Bipolar_BioMother_GWAS/BDmother_GCST90479698_MAGMA_P_clean.txt",
+  SCZ          = "Schizophrenia_GWAS/SCZ_GCST90018919_MAGMA_P_clean.txt",
+  Asthma       = "Asthma_GWAS/Asthma_GCST90399687_MAGMA_P_clean.txt",
+  COPD         = "COPD_GWAS/COPD_GCST90399695_MAGMA_P_clean.txt",
+  Splenomegaly = "Splenomegaly_GWAS/Spleno_GCST90480363_MAGMA_P_clean.txt",
+  RA           = "RA_GWAS/RA_GCST90480500_MAGMA_P_clean.txt",
+  SLE          = "SLE_GWAS/SLE_GCST90558100_MAGMA_P_clean.txt",
+  CKD          = "CKD_GWAS/CKD_GCST008065_MAGMA_P_clean.txt",
+  DKD          = "DKD_GWAS/DKD_GCST005881_MAGMA_P_clean.txt",
+  MG           = "MyastheniaGravis_GWAS/MG_GCST90432156_MAGMA_P_clean.txt")
+
+code_to_rat <- c(KIDNEY = "kidney", MUSCLE = "muscle", LUNG = "lung",
+                 SN = "substantia nigra", PFC = "PFC", SPLEEN = "spleen")
+
+runs <- fread(file.path(set_dir, "FCG_v2_runs.tsv"))[tissue != "LIVER"]   # no rat liver data
+stopifnot(nrow(runs) == 13, all(runs$study %in% names(clean_files)))
+
+# ---- Rat inputs ----
+GHE_SCE_rats_degs    <- readRDS(file.path(base, "GHE_SCE_sbgenes_by_tissue (1).RDS"))
+sex_effect_by_tissue <- readRDS(file.path(base, "sex_effect_by_tissue.RDS"))
+ortho_map <- as.data.table(readRDS(file.path(base, "ortho_rat_human_v3.RDS")))
+colnames(ortho_map)[3:4] <- c("rat_gene", "human_gene")
+ortho_map <- unique(ortho_map[!is.na(human_gene) & human_gene != "" &
+                              !is.na(rat_gene) & rat_gene != "", .(rat_gene, human_gene)])
+
+# Conditional set results from 7.3 (BH over 39 tests)
+cond_res <- fread(file.path(set_dir, "FCG_v2_MAGMA_matched_conditional_vs_original.csv"))[
+  , .(study = as.character(study), gene_set, P_BH_cond, robust)]
+
+# ---- Human symbol -> Entrez: same rule as the set files (7.1 / 5.1) ----
+symbol_to_entrez <- function(symbols) {
+  symbols <- unique(symbols)
+  by_sym <- suppressMessages(AnnotationDbi::select(org.Hs.eg.db, keys = symbols,
+                                                   keytype = "SYMBOL", columns = "ENTREZID"))
+  by_sym <- as.data.table(by_sym)[!is.na(ENTREZID)]
+  setnames(by_sym, "SYMBOL", "human_gene"); by_sym[, source := "SYMBOL"]
+
+  left <- setdiff(symbols, by_sym$human_gene)
+  by_alias <- data.table(human_gene = character(), ENTREZID = character(), source = character())
+  if (length(left) > 0) {
+    a <- suppressMessages(tryCatch(AnnotationDbi::select(org.Hs.eg.db, keys = left,
+                                                         keytype = "ALIAS", columns = "ENTREZID"),
+                                   error = function(e) NULL))
+    if (!is.null(a)) {
+      a <- as.data.table(a)[!is.na(ENTREZID)]
+      a <- a[, if (uniqueN(ENTREZID) == 1) .SD[1], by = ALIAS]   # drop ambiguous aliases
+      setnames(a, "ALIAS", "human_gene"); a[, source := "ALIAS"]
+      by_alias <- a
+    }
+  }
+  rbind(by_sym, by_alias, use.names = TRUE)
+}
+
+# Rat genes of one set -> Entrez, with log2FC / padj of the model that defines the set.
+# One row per Entrez ID (the MAGMA unit); if several rat genes map to it, all names are kept
+# and log2FC / padj are those of the rat gene with the smallest padj.
+rat_annotation <- function(tis, cls) {
+  spec <- switch(cls,
+    SB  = list(res = sex_effect_by_tissue[[tis]][["res_wt"]], deg = sex_effect_by_tissue[[tis]]$sb_genes),
+    SCE = list(res = GHE_SCE_rats_degs[[tis]][["res_SCE"]],   deg = GHE_SCE_rats_degs[[tis]]$SCE_DEGs),
+    GHE = list(res = GHE_SCE_rats_degs[[tis]][["res_GHE"]],   deg = GHE_SCE_rats_degs[[tis]]$GHE_DEGs))
+  orth <- ortho_map[rat_gene %in% unique(spec$deg)]
+  if (nrow(orth) == 0) return(data.table(ENTREZID = character(), human_gene = character(),
+                                         rat_gene = character(), log2FC = numeric(), padj = numeric()))
+  m <- merge(orth, symbol_to_entrez(orth$human_gene)[, .(human_gene, ENTREZID)], by = "human_gene")
+  r <- as.data.table(as.data.frame(spec$res), keep.rownames = "rat_gene")[
+    , .(rat_gene, log2FC = -log2FoldChange, padj)]          # positive = female-type higher
+  m <- merge(m, unique(r, by = "rat_gene"), by = "rat_gene", all.x = TRUE)
+  m[order(padj, na.last = TRUE),
+    .(human_gene = human_gene[1], rat_gene = paste(unique(rat_gene), collapse = ";"),
+      log2FC = log2FC[1], padj = padj[1]), by = ENTREZID]
+}
+
+# ---- MAGMA file readers ----
+read_genes_out <- function(f) fread(cmd = paste("grep -v '^#'", shQuote(f)), colClasses = list(character = "GENE"))
+read_gsa_out   <- function(f) fread(cmd = paste("grep -v '^#'", shQuote(f)))
+
+# Gene IDs of one set from a row-based MAGMA set file (set name followed by gene IDs)
+read_set <- function(f, set_name) {
+  ln  <- strsplit(readLines(f), "\t")
+  hit <- Filter(function(x) x[1] == set_name, ln)
+  stopifnot(length(hit) == 1)
+  hit[[1]][-1]
+}
+
+# Gene annotation file used in the MAGMA gene analysis, taken from its log
+# gene_prefix is the full relative path, e.g. "PD_GWAS/results/PDmix_FE_gene"
+find_annot <- function(study_dir, gene_prefix) {
+  log_f <- file.path(base, paste0(gene_prefix, ".log"))
+  cand  <- character(0)
+  if (file.exists(log_f)) {
+    log_txt <- readLines(log_f)
+    hit  <- unlist(regmatches(log_txt, gregexpr("[^ '\"=]+\\.genes\\.annot", log_txt)))
+    cand <- unique(c(hit, file.path(base, hit), file.path(study_dir, hit)))
+  }
+  cand <- c(cand, Sys.glob(file.path(study_dir, "LD_ref", "*.genes.annot")))
+  cand <- cand[file.exists(cand)]
+  if (length(cand) == 0) stop("No .genes.annot found for ", gene_prefix)
+  message("  annotation: ", cand[1])
+  cand[1]
+}
+
+# Lead SNP: smallest GWAS p-value among the SNPs MAGMA assigned to each gene
+lead_snps <- function(annot_f, gw, ids) {
+  ln   <- readLines(annot_f)
+  ln   <- ln[!startsWith(ln, "#")]
+  tok  <- strsplit(ln, "[ \t]+")
+  keep <- vapply(tok, `[`, "", 1) %in% ids
+  g2s  <- rbindlist(lapply(tok[keep], function(x) data.table(ENTREZID = x[1], SNP = x[-(1:2)])))
+  if (nrow(g2s) == 0) return(data.table(ENTREZID = character(), lead_SNP = character(), lead_SNP_P = numeric()))
+  g2s <- merge(g2s, gw, by = "SNP")
+  g2s[order(SNP_P), .(lead_SNP = SNP[1], lead_SNP_P = SNP_P[1]), by = ENTREZID]
+}
+
+# ---- Per GWAS: three conditional runs (SB, SCE, GHE) ----
+res <- rbindlist(lapply(seq_len(nrow(runs)), function(i) {
+  st   <- runs$study[i]
+  code <- runs$tissue[i]
+  tis  <- code_to_rat[[code]]
+  message("Study ", st, " (", code, ")")
+
+  # Gene p-values from the gene analysis (.gsa.genes.out has no P column);
+  # Bonferroni / BH over all genes tested in the gene analysis
+  gout <- read_genes_out(file.path(base, paste0(runs$gene_prefix[i], ".genes.out")))
+  stopifnot(all(c("GENE", "ZSTAT", "P") %in% names(gout)))
+  n_genes <- nrow(gout)
+  gout <- gout[, .(GENE, ZSTAT_gene = ZSTAT, P, P_bonf = pmin(1, P * n_genes), P_BH = p.adjust(P, "BH"))]
+
+  per_set <- rbindlist(lapply(c("SB", "SCE", "GHE"), function(cls) {
+    set_name <- paste0(code, "_", cls)
+    pre      <- file.path(base, paste0(runs$gene_prefix[i], ".cond_", cls))
+    f_genes  <- paste0(pre, ".gsa.genes.out")
+    if (!file.exists(f_genes)) stop("Missing ", f_genes, ": re-run 7.2 with --settings gene-info")
+
+    # Per-gene output of the conditional model (all genes in the analysis)
+    g <- read_genes_out(f_genes)
+    stopifnot(all(c("GENE", "NSNPS", "ZSTAT", "ZFITTED_BASE", "ZRESID_BASE") %in% names(g)))
+    gsa <- read_gsa_out(paste0(pre, ".gsa.out"))[VARIABLE == set_name]
+    stopifnot(nrow(gsa) == 1)
+
+    # Genes of the set; must equal the NGENES MAGMA used for the set result
+    g <- g[GENE %in% read_set(file.path(set_dir, paste0(set_name, "_cond_MAGMA.txt")), set_name)]
+    stopifnot(nrow(g) == gsa$NGENES)
+
+    # Add gene p-value from the gene analysis
+    g <- merge(g, gout, by = "GENE", all.x = TRUE)
+    stopifnot(!anyNA(g$P))
+
+    ann <- rat_annotation(tis, cls)
+    g <- merge(g, ann, by.x = "GENE", by.y = "ENTREZID", all.x = TRUE)
+    if (any(is.na(g$rat_gene))) warning(set_name, ": ", sum(is.na(g$rat_gene)), " genes without rat annotation")
+
+    g[, .(study = st, tissue = code, gene_set = set_name, set_class = cls,
+          set_NGENES = gsa$NGENES, BETA_cond = gsa$BETA, P_cond = gsa$P,
+          ENTREZID = GENE, human_gene, rat_gene, CHR, START, STOP, NSNPS,
+          ZSTAT, ZSTAT_gene, P, P_bonf, P_BH, ZFITTED_BASE, ZRESID_BASE,
+          log2FC, padj, n_genes_in_analysis = n_genes)]
+  }))
+
+  # Lead-SNP annotation (GWAS file read once per study)
+  study_dir <- dirname(file.path(base, clean_files[[st]]))
+  gw <- fread(file.path(base, clean_files[[st]]), select = c("SNP", "P"), colClasses = list(character = "SNP"))
+  setnames(gw, "P", "SNP_P")
+  setkey(gw, SNP)
+  ls <- lead_snps(find_annot(study_dir, runs$gene_prefix[i]), gw, unique(per_set$ENTREZID))
+  rm(gw); gc()
+  merge(per_set, ls, by = "ENTREZID", all.x = TRUE)
+}))
+stopifnot(uniqueN(res$gene_set) == 18, res[, uniqueN(paste(study, gene_set))] == 39)
+
+# Conditional set FDR and robustness from 7.3
+res <- merge(res, cond_res, by = c("study", "gene_set"), all.x = TRUE)
+
+# ---- Order and save ----
+tissue_order <- c("SN", "PFC", "LUNG", "SPLEEN", "KIDNEY", "MUSCLE")
+res[, `:=`(tissue = factor(tissue, tissue_order), set_class = factor(set_class, c("SB", "SCE", "GHE")),
+           study = factor(study, runs$study))]
+setorder(res, tissue, study, set_class, -ZRESID_BASE)
+setcolorder(res, c("study", "tissue", "gene_set", "set_class", "set_NGENES", "BETA_cond", "P_cond",
+                   "P_BH_cond", "robust", "rat_gene", "human_gene", "ENTREZID", "CHR", "START", "STOP",
+                   "NSNPS", "ZSTAT_gene", "ZSTAT", "ZFITTED_BASE", "ZRESID_BASE", "P", "P_bonf", "P_BH",
+                   "lead_SNP", "lead_SNP_P", "log2FC", "padj", "n_genes_in_analysis"))
+
+out_csv <- file.path(out_dir, "FCG_v2_MAGMA_conditional_per_gene.csv")
+fwrite(res, out_csv)
+if (requireNamespace("openxlsx", quietly = TRUE)) {
+  openxlsx::write.xlsx(list(all_set_genes  = res,
+                            gene_bonferroni = res[P_bonf < 0.05],
+                            sets_FDR_cond  = res[P_BH_cond < 0.05]),
+                       sub("\\.csv$", ".xlsx", out_csv), firstRow = TRUE, colWidths = "auto")
+}
+
+# ---- Print ----
+# One line per set: conditional result, genes significant at gene level, top genes by ZRESID_BASE
+print(res[, .(NGENES = set_NGENES[1], BETA_cond = signif(BETA_cond[1], 2), P_cond = signif(P_cond[1], 2),
+              P_BH_cond = signif(P_BH_cond[1], 2), n_gene_bonf = sum(P_bonf < 0.05),
+              top3_ZRESID = paste(head(human_gene[order(-ZRESID_BASE)], 3), collapse = ", ")),
+          by = .(study, gene_set)], nrows = 100)
+
+# Genes of sets significant after conditioning (FDR < 0.05 over 39 tests)
+print(res[P_BH_cond < 0.05,
+          .(study, gene_set, rat_gene, human_gene, NSNPS, ZSTAT = round(ZSTAT, 2),
+            ZRESID_BASE = round(ZRESID_BASE, 2), P = signif(P, 2), P_bonf = signif(P_bonf, 2),
+            lead_SNP, lead_SNP_P = signif(lead_SNP_P, 2), log2FC = round(log2FC, 2),
+            padj = signif(padj, 2))], nrows = 200)
+
+# Genes significant at the gene level (Bonferroni over all genes), any set
+print(res[P_bonf < 0.05,
+          .(study, gene_set, rat_gene, human_gene, ZRESID_BASE = round(ZRESID_BASE, 2),
+            P = signif(P, 2), P_bonf = signif(P_bonf, 2), lead_SNP)], nrows = 200)
+
+#######
+gene_level_association <- res
+```
+
+
+## 7.5 Figure: conditional gene-set heatmap
+
+One panel per tissue (liver excluded), with diseases as rows and Sex effect (SB), GHE and SCE as columns. Fill = -log10(P) of the conditional analysis; `*` = `P_BH_cond` < 0.05 (BH over the 39 tissue-matched tests). With `mode = "both"`, each class has two columns, unconditional (`Orig.`) and conditional (`Cond.`), each starred by its own BH-adjusted P over the same 39 tests. The number of genes in each set is printed in the cell. Cell size is fixed (ggh4x), panels are combined with cowplot, and text stays editable in the SVG.
+
+- **Input:**
+  - `gene_sets/FCG_v2/FCG_v2_MAGMA_matched_conditional_vs_original.csv` (7.3)
+- **Output:**
+  - `gene_sets/FCG_v2/FCG_v2_MAGMA_geneset_conditional_by_tissue.svg` and `.png` (`mode = "conditional"`)
+  - `gene_sets/FCG_v2/FCG_v2_MAGMA_geneset_orig_vs_conditional_by_tissue.svg` and `.png` (`mode = "both"`)
+
+```{r cond-heatmap}
+#rm(list = ls())
+library(data.table)
+library(ggplot2)
+library(scales)
+library(cowplot)
+set_null_device("png")
+library(svglite)
+library(ggh4x)
+
+plot_font <- "Liberation Sans"   # no showtext: text stays editable in the SVG
+
+set_dir <- "/pvol-FCG/files/MAGMA/gene_sets/FCG_v2"
+cmp <- fread(file.path(set_dir, "FCG_v2_MAGMA_matched_conditional_vs_original.csv"))
+stopifnot(nrow(cmp) == 39)
+
+# ---- Options ----
+mode        <- "conditional"   # "conditional" (3 columns per tissue) or "both" (unconditional + conditional)
+fdr_cut     <- 0.05            # asterisk: BH-adjusted P (39 tests) < fdr_cut
+show_ngenes <- F            # print the number of genes in the set in each cell
+cell_cm     <- 1.5             # side length of every square cell (cm)
+p_cap       <- 4               # colour limit for -log10(P)
+wrap_width  <- 24              # max characters per line for disease labels
+ncol_panel  <- 3               # panels per row
+base_size   <- 11              # base font size
+border_col  <- "grey30"        # colour of cell borders and panel frame
+fig_width   <- if (mode == "both") 19 else 13    # figure width (inches)
+fig_height  <- 7.5                               # figure height (inches)
+
+tissue_order  <- c("SN", "PFC", "LUNG", "SPLEEN", "KIDNEY", "MUSCLE")
+tissue_labels <- c(SN = "SN", PFC = "PFC", LUNG = "Lung",
+                   SPLEEN = "Spleen", KIDNEY = "Kidney", MUSCLE = "Muscle")
+class_labels  <- c(SB = "Sex effect", GHE = "GHE", SCE = "SCE")      # same column order as 6.3
+study_order   <- c("PD", "LBD", "BD_father", "BD_mother", "SCZ", "Asthma", "COPD",
+                   "Splenomegaly", "RA", "SLE", "CKD", "DKD", "MG")
+stopifnot(all(cmp$study %in% study_order), all(cmp$gwas_tissue %in% tissue_order))
+
+# ---- Long format: one row per cell ----
+cond <- cmp[, .(gwas_tissue, study, disease, set_class, NGENES,
+                analysis = "Cond.", P = P_cond, P_BH = P_BH_cond)]
+orig <- cmp[, .(gwas_tissue, study, disease, set_class, NGENES,
+                analysis = "Orig.", P = P, P_BH = P_BH_orig)]
+d_all <- if (mode == "both") rbind(orig, cond) else cond
+
+d_all[, star := fifelse(P_BH < fdr_cut, "*", "")]
+if (mode == "both") {
+  col_levels <- as.vector(t(outer(class_labels, c("Orig.", "Cond."), paste, sep = "\n")))
+  d_all[, column := factor(paste(class_labels[as.character(set_class)], analysis, sep = "\n"), col_levels)]
+} else {
+  d_all[, column := factor(class_labels[as.character(set_class)], class_labels)]
+}
+
+# ---- One panel per tissue, every cell exactly cell_cm x cell_cm ----
+panel_plot <- function(code, show_legend = FALSE) {
+  d <- d_all[gwas_tissue == code]
+  dis_levels <- unique(d[order(match(study, study_order)), disease])
+  d[, disease := factor(disease, levels = rev(dis_levels))]
+  n_rows <- nlevels(d$disease)
+  n_cols <- nlevels(droplevels(d$column))
+
+  p <- ggplot(d, aes(x = column, y = disease)) +
+    geom_tile(aes(fill = -log10(P)), colour = border_col, linewidth = 0.4) +
+    geom_text(aes(label = star), size = 6, vjust = 0.5, family = plot_font)
+  if (show_ngenes) {
+    p <- p + geom_text(aes(label = paste0("n=", NGENES)), size = 2.4, colour = "grey25",
+                       family = plot_font, position = position_nudge(y = -0.33))
+  }
+  p +
+    scale_fill_gradientn(colours = c("#FFFFFF", "#FEE8C8", "#FDBB84", "#FC8D59", "#E34A33", "#D7301F"),
+                         limits = c(0, p_cap), oob = squish, breaks = 0:p_cap,
+                         name = expression(-log[10](P))) +
+    scale_x_discrete(position = "top", expand = c(0, 0), drop = TRUE) +
+    scale_y_discrete(labels = label_wrap(wrap_width), expand = c(0, 0)) +
+    force_panelsizes(rows = unit(n_rows * cell_cm, "cm"),                # fixed absolute panel size
+                     cols = unit(n_cols * cell_cm, "cm")) +
+    labs(x = NULL, y = NULL, title = tissue_labels[[code]]) +
+    theme_minimal(base_size = base_size, base_family = plot_font) +
+    theme(panel.grid = element_blank(),
+          panel.border = element_rect(fill = NA, colour = border_col, linewidth = 0.6),
+          plot.title = element_text(hjust = 0.5, size = base_size + 2),
+          axis.text.x.top = element_text(size = base_size - 2, lineheight = 0.9),
+          axis.text.y = element_text(lineheight = 0.9),
+          legend.position = if (show_legend) "right" else "none")
+}
+
+codes <- intersect(tissue_order, unique(d_all$gwas_tissue))
+message("Tissues plotted: ", paste(tissue_labels[codes], collapse = ", "))
+
+# Panels without legends; cowplot does not align them, so fixed cell sizes are kept
+panels <- lapply(codes, panel_plot)
+grid_p <- plot_grid(plotlist = panels, ncol = ncol_panel, align = "none")
+
+# Shared legend taken from one panel (all panels use the same colour limits)
+legend <- get_legend(panel_plot(codes[1], show_legend = TRUE))
+legend <- if (is.list(legend) && !inherits(legend, "gtable")) legend[[1]] else legend
+
+p <- plot_grid(grid_p, legend, ncol = 2, rel_widths = c(1, 0.08))
+p
+
+out_stem <- if (mode == "both") "FCG_v2_MAGMA_geneset_orig_vs_conditional_by_tissue" else
+            "FCG_v2_MAGMA_geneset_conditional_by_tissue"
+ggsave(file.path(set_dir, paste0(out_stem, ".svg")), p,
+       width = fig_width, height = fig_height, device = svglite, bg = "white")
+ggsave(file.path(set_dir, paste0(out_stem, ".png")), p,
+       width = fig_width, height = fig_height, dpi = 300, bg = "white")
+
+# Cells with an asterisk
+print(d_all[star == "*", .(tissue = gwas_tissue, disease, set_class, analysis, NGENES,
+                           P = signif(P, 2), P_BH = signif(P_BH, 2))])
+```
+# 7.6 Gene-level heatmaps for gene sets significant in the conditional analysis
+# Rows: genes of the set, ordered by ZRESID_BASE (association relative to the tissue background;
+#       largest contributors to the conditional enrichment at the top)
+# Columns: Sex effect (WT model), GHE and SCE (FCG model); fill = rat log2FC; * = padj < 0.05
+# Input:  gene_sets/FCG_v2/conditional_per_gene/FCG_v2_MAGMA_conditional_per_gene.csv (7.4)
+#         GHE_SCE_sbgenes_by_tissue (1).RDS, sex_effect_by_tissue.RDS
+# Output: gene_sets/FCG_v2/conditional_per_gene/heatmaps/Cond_<Tissue>_<study>_<gene_set>.png and svg/
+
+```{r}
+#rm(list = ls())
+library(data.table)
+library(ggplot2)
+library(scales)
+library(svglite)
+
+plot_font <- "Liberation Sans"
+base    <- "/pvol-FCG/files/MAGMA"
+set_dir <- file.path(base, "gene_sets/FCG_v2")
+in_dir  <- file.path(set_dir, "conditional_per_gene")
+out_dir <- file.path(in_dir, "heatmaps")
+svg_dir <- file.path(out_dir, "svg")
+dir.create(svg_dir, showWarnings = FALSE, recursive = TRUE)
+
+# ---- Options ----
+max_genes  <- 40      # large sets: only the top genes by ZRESID_BASE are shown
+lfc_cap    <- 1.5     # colour limit for |log2FC|
+padj_cut   <- 0.05    # asterisk: padj < padj_cut in that model's DESeq2 result
+save_png   <- TRUE    # SVG is always saved; PNG in addition for quick viewing
+
+# Red dot: gene associated with the matched disease
+#   "snp_gws"  : the gene's lead SNP (smallest GWAS P among the SNPs MAGMA assigned to the gene body)
+#                has P < 5e-8, i.e. the rsID in the row label is genome-wide significant
+#   "gene_bonf": MAGMA gene analysis (genes.out) P, Bonferroni over all genes < 0.05
+#   "either"   : either of the two
+assoc_rule  <- "snp_gws"
+snp_p_cut   <- 5e-8
+legend_text <- NULL   # NULL: built from the rule; or a fixed suffix, e.g. " associated SNP"
+dot_col     <- "#D7191C"
+dot_pad     <- 0.35   # space left of the first column for the dots (in column widths)
+
+code_to_rat     <- c(KIDNEY = "kidney", MUSCLE = "muscle", LUNG = "lung",
+                     SN = "substantia nigra", PFC = "PFC", SPLEEN = "spleen")
+tissue_labels   <- c(SN = "SN", PFC = "PFC", LUNG = "Lung",
+                     SPLEEN = "Spleen", KIDNEY = "Kidney", MUSCLE = "Muscle")
+tissue_order    <- names(tissue_labels)
+disease_display <- c(PD = "Parkinson's disease", LBD = "Dementia with Lewy bodies",
+                     BD_father = "Bipolar disorder (biological father)",
+                     BD_mother = "Bipolar disorder (biological mother)", SCZ = "Schizophrenia",
+                     Asthma = "Asthma", COPD = "Chronic obstructive pulmonary disease",
+                     Splenomegaly = "Splenomegaly", RA = "Rheumatoid arthritis",
+                     SLE = "Systemic lupus erythematosus", CKD = "Chronic kidney disease",
+                     DKD = "Diabetic kidney disease in diabetes", MG = "Myasthenia gravis")
+disease_abbr    <- c(PD = "PD", LBD = "DLB", BD_father = "BD (father)", BD_mother = "BD (mother)",
+                     SCZ = "SCZ", Asthma = "Asthma", COPD = "COPD", Splenomegaly = "Splenomegaly",
+                     RA = "RA", SLE = "SLE", CKD = "CKD", DKD = "DKD", MG = "MG")
+col_labels <- c(SB = "Sex effect", GHE = "GHE", SCE = "SCE")
+
+stopifnot(assoc_rule %in% c("snp_gws", "gene_bonf", "either"))
+legend_suffix <- if (!is.null(legend_text)) legend_text else
+  switch(assoc_rule,
+         snp_gws   = sprintf(" associated SNP (P < %s)", format(snp_p_cut, scientific = TRUE)),
+         gene_bonf = " associated gene (MAGMA, Bonferroni)",
+         either    = " associated gene or SNP")
+
+# ---- Inputs ----
+res <- fread(file.path(in_dir, "FCG_v2_MAGMA_conditional_per_gene.csv"),
+             colClasses = list(character = "ENTREZID"))
+stopifnot(all(c("P_bonf", "lead_SNP", "lead_SNP_P", "ZRESID_BASE") %in% names(res)))
+GHE_SCE_rats_degs    <- readRDS(file.path(base, "GHE_SCE_sbgenes_by_tissue (1).RDS"))
+sex_effect_by_tissue <- readRDS(file.path(base, "sex_effect_by_tissue.RDS"))
+
+# All tissue-matched sets (13 GWAS x SB / GHE / SCE), significant or not,
+# ordered by tissue, disease and class
+sets <- unique(res[, .(tissue, study, set_class, gene_set)])
+sets <- sets[order(match(tissue, tissue_order), match(study, names(disease_display)),
+                   match(set_class, names(col_labels)))]
+stopifnot(nrow(sets) == 39, all(sets$study %in% names(disease_abbr)))
+print(sets)
+
+# Rat log2FC / padj in all three models for the given rat genes
+rat_expr <- function(tis, rat_genes) {
+  spec <- list(SB  = sex_effect_by_tissue[[tis]][["res_wt"]],
+               GHE = GHE_SCE_rats_degs[[tis]][["res_GHE"]],
+               SCE = GHE_SCE_rats_degs[[tis]][["res_SCE"]])
+  rbindlist(lapply(names(spec), function(m) {
+    r <- as.data.table(as.data.frame(spec[[m]]), keep.rownames = "rat_gene")
+    r <- unique(r, by = "rat_gene")[rat_gene %in% rat_genes,
+                                    .(rat_gene, log2FC = -log2FoldChange, padj)]   # positive = female-type higher
+    r[, model := m]
+  }))
+}
+
+plot_one <- function(s, gs) {
+  z <- res[study == s & gene_set == gs]
+  stopifnot(nrow(z) > 0)
+  code  <- z$tissue[1]
+  n_all <- nrow(z)
+
+  # Order by contribution (ZRESID_BASE, high to low); keep the top max_genes
+  z <- z[order(-ZRESID_BASE)][seq_len(min(.N, max_genes))]
+  z[, rat1 := sub(";.*", "", rat_gene)]      # first rat ortholog if several map to one human gene
+  z[, label := make.unique(paste0(fifelse(is.na(human_gene), ENTREZID, human_gene), " (",
+                                  fifelse(is.na(lead_SNP), "-", lead_SNP), ")"))]
+  row_levels <- rev(z$label)                  # largest contributor at the top
+
+  # Disease association of each gene
+  snp_sig  <- !is.na(z$lead_SNP_P) & z$lead_SNP_P < snp_p_cut
+  gene_sig <- !is.na(z$P_bonf) & z$P_bonf < 0.05
+  z[, assoc := switch(assoc_rule, snp_gws = snp_sig, gene_bonf = gene_sig, either = snp_sig | gene_sig)]
+  key_text <- paste0(disease_abbr[[s]], legend_suffix)
+
+  # Long format: one row per gene x model (missing genes -> grey cell)
+  ex   <- rat_expr(code_to_rat[[code]], z$rat1)
+  long <- CJ(label = z$label, model = names(col_labels))
+  long <- merge(long, z[, .(label, rat1)], by = "label")
+  long <- merge(long, ex, by.x = c("rat1", "model"), by.y = c("rat_gene", "model"), all.x = TRUE)
+  long[, `:=`(label = factor(label, row_levels),
+              model = factor(col_labels[model], col_labels),
+              star  = fifelse(!is.na(padj) & padj < padj_cut, "*", ""))]
+
+  # Dots left of the first column (inside the padded area, outside the tile frame)
+  dots <- z[assoc == TRUE, .(label = factor(label, row_levels), key = key_text)]
+
+  ttl <- paste0(tissue_labels[[code]], ": ", disease_display[[s]])
+  sub <- sprintf("%s | conditional beta = %.2f, P = %.2g, FDR = %.2g | %s, ordered by ZRESID_BASE",
+                 gs, z$BETA_cond[1], z$P_cond[1], z$P_BH_cond[1],
+                 if (n_all > max_genes) sprintf("top %d of %d genes", max_genes, n_all) else
+                   sprintf("%d genes", n_all))
+
+  p <- ggplot(long, aes(x = model, y = label)) +
+    geom_tile(aes(fill = log2FC), colour = "white", linewidth = 0.4) +
+    geom_text(aes(label = star), size = 4, vjust = 0.75, family = plot_font) +
+    annotate("rect", xmin = 0.5, xmax = length(col_labels) + 0.5,
+             ymin = 0.5, ymax = nrow(z) + 0.5, fill = NA, colour = "grey40", linewidth = 0.6) +
+    scale_fill_gradientn(colours = c("#1B7837", "#5AAE61", "#A6DBA0", "#F7F7F7",
+                                     "#FDB863", "#F08A2E", "#E66101"),
+                         values = rescale(c(-1, -0.5, -0.15, 0, 0.15, 0.5, 1)),
+                         limits = c(-lfc_cap, lfc_cap), oob = squish, na.value = "grey90",
+                         name = expression(log[2]~FC)) +
+    scale_x_discrete(position = "top") +
+    scale_y_discrete(expand = c(0, 0)) +
+        coord_fixed(ratio = 0.35,
+                xlim = c(0.5 - dot_pad, length(col_labels) + 0.5),   # space for the dots left of the tiles
+                expand = FALSE, clip = "off") +
+    labs(x = NULL, y = NULL, title = ttl, subtitle = sub) +
+    theme_minimal(base_size = 10, base_family = plot_font) +
+    theme(panel.grid = element_blank(),
+          axis.text.x.top = element_text(size = 9),
+          axis.text.y = element_text(face = "italic", size = 8),
+          plot.title = element_text(hjust = 0.5, size = 11),
+          plot.subtitle = element_text(hjust = 0.5, size = 8, colour = "grey30"),
+          legend.position = "right", legend.justification = "top")
+
+  if (nrow(dots) > 0) {
+    p <- p +
+      geom_point(data = dots, aes(x = 0.5 - dot_pad / 2, y = label, shape = key),
+                 colour = dot_col, size = 2.2, inherit.aes = FALSE) +
+      scale_shape_manual(values = setNames(16, key_text), name = NULL) +
+      guides(fill  = guide_colourbar(order = 1),
+             shape = guide_legend(order = 2, override.aes = list(colour = dot_col, size = 3)))
+  }
+
+  h <- max(3.5, 0.2 * nrow(z) + 2)
+  f <- paste0("Cond_", tissue_labels[[code]], "_", s, "_", gs)
+  ggsave(file.path(svg_dir, paste0(f, ".svg")), p, width = 7.5, height = h,
+         device = svglite, bg = "white", limitsize = FALSE)
+  if (save_png) {
+    ggsave(file.path(out_dir, paste0(f, ".png")), p, width = 7.5, height = h, dpi = 300,
+           device = ragg::agg_png, bg = "white", limitsize = FALSE)
+  }
+
+  data.table(tissue = tissue_labels[[code]], study = s, gene_set = gs,
+             P_BH_cond = signif(z$P_BH_cond[1], 2),
+             n_genes_set = n_all, n_plotted = nrow(z),
+             n_assoc_plotted = nrow(dots),
+             assoc_genes = paste(z[assoc == TRUE, paste0(human_gene, " (", lead_SNP, ")")], collapse = ", "),
+             n_star_SB  = long[model == "Sex effect" & star == "*", .N],
+             n_star_GHE = long[model == "GHE" & star == "*", .N],
+             n_star_SCE = long[model == "SCE" & star == "*", .N],
+             top_genes  = paste(head(z$human_gene, 5), collapse = ", "),
+             svg = file.path("svg", paste0(f, ".svg")))
+}
+
+plot_summary <- rbindlist(Map(plot_one, sets$study, sets$gene_set))
+print(plot_summary, nrows = 100)
+list.files(svg_dir, pattern = "^Cond_.*\\.svg$")   # expect 39 files
+```
